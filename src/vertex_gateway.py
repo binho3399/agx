@@ -9,16 +9,20 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import copy
 import datetime
+import errno
 import hmac
 import http.server
 import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -28,7 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import account_pool as ap
 import agx_cli as ga
@@ -49,7 +53,11 @@ GW_TOOL_PRECOMMIT_CHARS = 360
 class _CompositeCancelEvent:
     """轻量组合取消事件：同时监听下游客户端断连/stop 信号与单次尝试的漂移快切信号。"""
 
-    def __init__(self, primary: threading.Event | None, secondary: threading.Event) -> None:
+    def __init__(
+        self,
+        primary: threading.Event | _CompositeCancelEvent | None,
+        secondary: threading.Event,
+    ) -> None:
         self._primary = primary
         self._secondary = secondary
 
@@ -64,14 +72,164 @@ class _CompositeCancelEvent:
             return True
         if self._primary is None:
             return self._secondary.wait(timeout)
-        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
-        while not self.is_set():
-            rem = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
-            if self._secondary.wait(rem):
+        if timeout is not None and timeout <= 0:
+            return self.is_set()
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            if self.is_set():
                 return True
-            if self.is_set() or (deadline is not None and time.monotonic() >= deadline):
-                break
-        return self.is_set()
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.is_set()
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._secondary.wait(step):
+                return True
+
+
+_DISCONNECT_ERRNOS = frozenset({
+    errno.ECONNRESET,
+    errno.EPIPE,
+    errno.ENOTCONN,
+    errno.ESHUTDOWN,
+    errno.ETIMEDOUT,
+    errno.ECONNABORTED,
+    errno.EBADF,
+})
+
+_TRANSIENT_ERRNOS = frozenset({
+    errno.EAGAIN,
+    errno.EWOULDBLOCK,
+    errno.EINTR,
+})
+
+
+@contextlib.contextmanager
+def _watch_client_disconnect(conn: Any, poll_interval: float = 0.25) -> Iterator[threading.Event]:
+    """实时监听客户端 HTTP TCP 连接断连事件，在无字节输出期间也能立即感知客户端关闭/取消。"""
+    client_gone = threading.Event()
+    if not isinstance(conn, socket.socket) or isinstance(conn, ssl.SSLSocket):
+        yield client_gone
+        return
+
+    try:
+        fd = conn.fileno()
+    except (OSError, ValueError):
+        yield client_gone
+        return
+    if fd < 0:
+        yield client_gone
+        return
+
+    stop_event = threading.Event()
+    interval = max(0.02, float(poll_interval))
+    peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+    use_poll = callable(getattr(select, "poll", None))
+    poll_mask = (
+        getattr(select, "POLLIN", 0)
+        | getattr(select, "POLLHUP", 0)
+        | getattr(select, "POLLERR", 0)
+        | getattr(select, "POLLRDHUP", 0)
+    )
+    poll_nval = getattr(select, "POLLNVAL", 0)
+
+    def _watcher() -> None:
+        poller = None
+        if use_poll:
+            try:
+                poller = select.poll()
+                poller.register(fd, poll_mask)
+            except (OSError, ValueError):
+                return
+
+        while not stop_event.is_set():
+            ready = False
+            invalid_fd = False
+            try:
+                if poller is not None:
+                    events = poller.poll(0)
+                    for _, ev in events:
+                        if poll_nval and (ev & poll_nval):
+                            invalid_fd = True
+                            break
+                        if ev & poll_mask:
+                            ready = True
+                            break
+                else:
+                    rlist, _, xlist = select.select([conn], [], [conn], 0.0)
+                    ready = bool(rlist or xlist)
+            except ValueError:
+                try:
+                    if conn.fileno() < 0 and not stop_event.is_set():
+                        client_gone.set()
+                except (OSError, ValueError):
+                    if not stop_event.is_set():
+                        client_gone.set()
+                return
+            except OSError as exc:
+                err_no = getattr(exc, "errno", None)
+                if err_no in _TRANSIENT_ERRNOS:
+                    if stop_event.wait(interval):
+                        return
+                    continue
+                if not stop_event.is_set() and err_no in _DISCONNECT_ERRNOS:
+                    client_gone.set()
+                return
+
+            if stop_event.is_set():
+                return
+
+            if invalid_fd:
+                if not stop_event.is_set():
+                    client_gone.set()
+                return
+
+            if ready:
+                try:
+                    peeked = conn.recv(1, peek_flags)
+                except (BlockingIOError, InterruptedError):
+                    pass
+                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                    if not stop_event.is_set():
+                        client_gone.set()
+                    return
+                except (ValueError, NotImplementedError, ssl.SSLError):
+                    return
+                except OSError as exc:
+                    err_no = getattr(exc, "errno", None)
+                    if err_no in _TRANSIENT_ERRNOS:
+                        pass
+                    elif err_no in _DISCONNECT_ERRNOS:
+                        if not stop_event.is_set():
+                            client_gone.set()
+                        return
+                    else:
+                        return
+                else:
+                    if peeked == b"":
+                        if not stop_event.is_set():
+                            client_gone.set()
+                        return
+                    # Non-empty bytes (e.g. HTTP/1.1 pipelined bytes): NOT a disconnect;
+                    # fall through to stop_event.wait(interval) to avoid busy-spinning.
+
+            if stop_event.wait(interval):
+                return
+
+    watcher_thread = threading.Thread(
+        target=_watcher,
+        name=f"agx-client-disconnect-watcher-{fd}",
+        daemon=True,
+    )
+    watcher_thread.start()
+    try:
+        yield client_gone
+    finally:
+        stop_event.set()
+        watcher_thread.join(timeout=1.0)
+
 
 _KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
@@ -79,6 +237,7 @@ _KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-
 VERTEX_MODEL_ALIASES: dict[str, str] = {
     "gemini-4-carbon": "ultra",
     "gemini-4-neon": "pro",
+    "gemini-4-argon": "pro",
     "gemini-4-hydrogen": "fast",
     "gemini-auto": "auto",
     "gemini-ultra": "ultra",
@@ -88,12 +247,19 @@ VERTEX_MODEL_ALIASES: dict[str, str] = {
     "gemini-2.5-pro-preview": "pro",
     "gemini-3-pro": "pro",
     "gemini-3-pro-preview": "pro",
+    "gemini-3.1-pro": "pro",
+    "gemini-3.1-pro-preview": "pro",
     "gemini-flash": "fast",
     "gemini-2.5-flash": "fast",
     "gemini-2.5-flash-preview": "fast",
     "gemini-3-flash": "fast",
     "gemini-3-flash-preview": "fast",
+    "gemini-3.6-flash": "fast",
+    "gemini-3.7-flash": "fast",
+    "gemini-3.8-flash": "fast",
     "gemini-2.5-flash-lite": "flash-lite",
+    "gemini-3.1-flash-lite": "flash-lite",
+    "gemini-3.1-flash-lite-preview": "flash-lite",
     "gemini-flash-lite": "flash-lite",
     "gemini-flash-plus": "flash-plus",
     "gemini-thinking": "thinking",
@@ -533,6 +699,9 @@ def strip_model_resource_prefix(raw_model: str) -> str:
     return m.strip()
 
 
+_PREVIEW_SUFFIX_RE = re.compile(r"-preview(?:-[0-9-]+)?$")
+
+
 def resolve_vertex_model(
     raw_model: str,
     state: dict[str, Any],
@@ -543,26 +712,48 @@ def resolve_vertex_model(
     if not cleaned:
         cleaned = default_model or ga.get_effective_defaults(state)["model"]
     low = re.sub(r"[\s_]+", "-", cleaned.lower())
+    no_preview = _PREVIEW_SUFFIX_RE.sub("", low)
+
+    norm_keys: list[str] = [low]
+    if no_preview and no_preview != low:
+        norm_keys.append(no_preview)
+    for base_key in list(norm_keys):
+        for suffix, _ in mb.EFFORT_SUFFIX_RULES:
+            if base_key.endswith(suffix) and len(base_key) > len(suffix):
+                stripped = base_key[: len(base_key) - len(suffix)]
+                if stripped and stripped not in norm_keys:
+                    norm_keys.append(stripped)
+                stripped_no_prev = _PREVIEW_SUFFIX_RE.sub("", stripped)
+                if stripped_no_prev and stripped_no_prev not in norm_keys:
+                    norm_keys.append(stripped_no_prev)
+                break
 
     # 1. 优先匹配账号实时 available_models 生成的 Vertex slug（保证精准命中账号真实 modeId）
     avail = state.get("available_models", [])
     if isinstance(avail, list):
-        for rec in avail:
-            if not isinstance(rec, dict):
-                continue
-            disp = ga.model_display_name_from_record(rec)
-            slug = _slugify_model_name(disp)
-            mid = str(rec.get("id") or "").strip()
-            if low == slug or (mid and low == mid.lower()):
-                cat_enum, _, resolved_id = ga.resolve_model_spec(mid or disp, "", state)
-                return (mid or disp), resolved_id, (slug or cleaned)
+        for key in norm_keys:
+            for rec in avail:
+                if not isinstance(rec, dict):
+                    continue
+                disp = ga.model_display_name_from_record(rec)
+                slug = _slugify_model_name(disp)
+                mid = str(rec.get("id") or "").strip()
+                if key == slug or (mid and key == mid.lower()):
+                    cat_enum, _, resolved_id = ga.resolve_model_spec(mid or disp, "", state)
+                    return (mid or disp), resolved_id, (slug or cleaned)
 
-    # 2. 尝试直接解析或去掉 gemini- 前缀解析（如 gemini-4-carbon -> 4-carbon / carbon）
-    candidates = [cleaned]
-    if low.startswith("gemini-"):
-        candidates.append(low.removeprefix("gemini-"))
-    if low in VERTEX_MODEL_ALIASES:
-        candidates.append(VERTEX_MODEL_ALIASES[low])
+    # 2. 尝试直接解析、去掉 gemini- 前缀、或命中 VERTEX_MODEL_ALIASES（含 -preview 归一化）
+    candidates: list[str] = [cleaned]
+    for key in norm_keys:
+        if key not in candidates:
+            candidates.append(key)
+        if key.startswith("gemini-"):
+            short = key.removeprefix("gemini-")
+            if short and short not in candidates:
+                candidates.append(short)
+        alias_target = VERTEX_MODEL_ALIASES.get(key)
+        if alias_target and alias_target not in candidates:
+            candidates.append(alias_target)
 
     for cand in candidates:
         try:
@@ -913,6 +1104,8 @@ def extract_vertex_thinking_options(
                     "MEDIUM": "medium",
                     "HIGH": "high",
                     "EXTENDED": "high",
+                    "EXTRA_HIGH": "max",
+                    "EXTRA-HIGH": "max",
                     "MAX": "max",
                     "XHIGH": "max",
                     "DEEP": "max",
@@ -1987,50 +2180,26 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             fallback_cookie=fallback_cookie,
         )
 
-        for idx, slot in enumerate(candidates):
-            has_next = (idx + 1) < len(candidates)
-            slot_state = (
-                dict(slot.state)
-                if (slot.is_legacy_root and not use_pool)
-                else ga._decorate_slot_state(slot)
-            )
-            slot_cookie = slot.cookie_str
-
-            if not slot_state.get("logged_in") and not slot_cookie and not self.server.allow_unauth_upstream:
-                if use_pool:
-                    ap.record_account_failure(slot.name, "401")
-                    if has_next:
-                        continue
-                self._raise_gateway_error(
-                    protocol,
-                    401,
-                    "UNAUTHENTICATED",
-                    "Gemini Agent backend is not logged in. Run `agx login` first.",
+        with _watch_client_disconnect(getattr(self, "connection", None)) as client_gone:
+            for idx, slot in enumerate(candidates):
+                if client_gone.is_set():
+                    return {
+                        "result": {"ok": False, "cancelled": True, "summary": {}},
+                        "slot": slot,
+                        "canonical_model": raw_model,
+                        "include_thoughts": False,
+                        "upstream_failed": False,
+                        "client_disconnected": True,
+                    }
+                has_next = (idx + 1) < len(candidates)
+                slot_state = (
+                    dict(slot.state)
+                    if (slot.is_legacy_root and not use_pool)
+                    else ga._decorate_slot_state(slot)
                 )
+                slot_cookie = slot.cookie_str
 
-            try:
-                bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
-                    raw_model, slot_state, default_model
-                )
-            except (VertexApiError, mb.ProtocolApiError, ValueError) as exc:
-                if use_pool and has_next:
-                    continue
-                if isinstance(exc, (VertexApiError, mb.ProtocolApiError)):
-                    raise
-                self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
-
-            effort, include_thoughts = resolve_effort_fn(inferred_effort)
-            transport, feature_mode, conv_id = self._resolve_transport_and_feature(
-                cfg,
-                slot_state,
-                effort,
-                protocol=protocol,
-                has_tools=has_tools,
-            )
-
-            attachments: list[dict[str, Any]] = []
-            if media_items:
-                if not slot_cookie:
+                if not slot_state.get("logged_in") and not slot_cookie and not self.server.allow_unauth_upstream:
                     if use_pool:
                         ap.record_account_failure(slot.name, "401")
                         if has_next:
@@ -2041,105 +2210,186 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         "UNAUTHENTICATED",
                         "Gemini Agent backend is not logged in. Run `agx login` first.",
                     )
+
                 try:
-                    attachments = ga.upload_media_attachments(
-                        media_items,
-                        slot_state,
-                        slot_cookie,
-                        timeout=min(60, max(15, int(self.server.upstream_timeout))),
+                    bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
+                        raw_model, slot_state, default_model
                     )
-                    if slot_state.get("_refreshed_cookie"):
-                        slot_cookie = str(slot_state["_refreshed_cookie"])
-                    elif slot.is_legacy_root and not use_pool:
-                        slot_cookie = ga.load_cookie() or slot_cookie
-                except ga.ScottyUploadError as exc:
-                    can_fo, reason = ap.classify_failover_error(scotty_status=exc.status_code)
-                    if use_pool and can_fo:
-                        ap.record_account_failure(slot.name, reason)
-                        if has_next:
-                            continue
-                    if exc.status_code in (401, 403):
-                        self._raise_gateway_error(protocol, 401, "UNAUTHENTICATED", str(exc))
-                    if exc.status_code == 429:
-                        self._raise_gateway_error(protocol, 429, "RESOURCE_EXHAUSTED", str(exc))
-                    self._raise_gateway_error(protocol, 502, "UNAVAILABLE", str(exc))
-                except ValueError as exc:
+                except (VertexApiError, mb.ProtocolApiError, ValueError) as exc:
+                    if use_pool and has_next:
+                        continue
+                    if isinstance(exc, (VertexApiError, mb.ProtocolApiError)):
+                        raise
                     self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
 
-            on_frame_cb: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
-            cancel_ev: threading.Event | None = None
-            stream_state_fn: Callable[[], tuple[bool, bool, bool]] | None = None
-            if make_stream_hooks_fn is not None:
-                on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
-                    canonical_model, include_thoughts
+                effort, include_thoughts = resolve_effort_fn(inferred_effort)
+                transport, feature_mode, conv_id = self._resolve_transport_and_feature(
+                    cfg,
+                    slot_state,
+                    effort,
+                    protocol=protocol,
+                    has_tools=has_tools,
                 )
 
-            result = self._run_guarded_upstream_turn(
-                prompt=prompt,
-                state=slot_state,
-                cookie_str=slot_cookie,
-                bg3_model=bg3_model,
-                mode_id=mode_id or None,
-                effort=effort,
-                transport=transport,
-                feature_mode=feature_mode,
-                conversation_id=conv_id,
-                attachments=attachments or None,
-                tool_nonce=tool_nonce,
-                allowed_tool_names=allowed_tool_names,
-                on_frame=on_frame_cb,
-                cancel_event=cancel_ev,
-            )
+                attachments: list[dict[str, Any]] = []
+                if media_items:
+                    if not slot_cookie:
+                        if use_pool:
+                            ap.record_account_failure(slot.name, "401")
+                            if has_next:
+                                continue
+                        self._raise_gateway_error(
+                            protocol,
+                            401,
+                            "UNAUTHENTICATED",
+                            "Gemini Agent backend is not logged in. Run `agx login` first.",
+                        )
+                    try:
+                        attachments = ga.upload_media_attachments(
+                            media_items,
+                            slot_state,
+                            slot_cookie,
+                            timeout=min(60, max(15, int(self.server.upstream_timeout))),
+                        )
+                        if slot_state.get("_refreshed_cookie"):
+                            slot_cookie = str(slot_state["_refreshed_cookie"])
+                        elif slot.is_legacy_root and not use_pool:
+                            slot_cookie = ga.load_cookie() or slot_cookie
+                    except ga.ScottyUploadError as exc:
+                        if client_gone.is_set():
+                            return {
+                                "result": {"ok": False, "cancelled": True, "summary": {}},
+                                "slot": slot,
+                                "canonical_model": canonical_model,
+                                "include_thoughts": include_thoughts,
+                                "upstream_failed": False,
+                                "client_disconnected": True,
+                            }
+                        can_fo, reason = ap.classify_failover_error(scotty_status=exc.status_code)
+                        if use_pool and can_fo:
+                            ap.record_account_failure(slot.name, reason)
+                            if has_next:
+                                continue
+                        if exc.status_code in (401, 403):
+                            self._raise_gateway_error(protocol, 401, "UNAUTHENTICATED", str(exc))
+                        if exc.status_code == 429:
+                            self._raise_gateway_error(protocol, 429, "RESOURCE_EXHAUSTED", str(exc))
+                        self._raise_gateway_error(protocol, 502, "UNAVAILABLE", str(exc))
+                    except ValueError as exc:
+                        self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
+                    if client_gone.is_set():
+                        return {
+                            "result": {"ok": False, "cancelled": True, "summary": {}},
+                            "slot": slot,
+                            "canonical_model": canonical_model,
+                            "include_thoughts": include_thoughts,
+                            "upstream_failed": False,
+                            "client_disconnected": True,
+                        }
 
-            headers_committed, client_disconnected, stopped = (
-                stream_state_fn() if stream_state_fn is not None else (False, False, False)
-            )
-            if client_disconnected:
+                on_frame_cb: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+                effective_cancel: _CompositeCancelEvent = _CompositeCancelEvent(client_gone, threading.Event())
+                stream_state_fn: Callable[[], tuple[bool, bool, bool]] | None = None
+                if make_stream_hooks_fn is not None:
+                    raw_on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
+                        canonical_model, include_thoughts
+                    )
+                    effective_cancel = _CompositeCancelEvent(client_gone, cancel_ev)
+
+                    def _disconnect_guarded_on_frame(
+                        snap: dict[str, Any],
+                        raw_ev: dict[str, Any],
+                        _cb: Callable[[dict[str, Any], dict[str, Any]], None] = raw_on_frame_cb,
+                    ) -> None:
+                        if client_gone.is_set():
+                            return
+                        _cb(snap, raw_ev)
+
+                    on_frame_cb = _disconnect_guarded_on_frame
+
+                result = self._run_guarded_upstream_turn(
+                    prompt=prompt,
+                    state=slot_state,
+                    cookie_str=slot_cookie,
+                    bg3_model=bg3_model,
+                    mode_id=mode_id or None,
+                    effort=effort,
+                    transport=transport,
+                    feature_mode=feature_mode,
+                    conversation_id=conv_id,
+                    attachments=attachments or None,
+                    tool_nonce=tool_nonce,
+                    allowed_tool_names=allowed_tool_names,
+                    on_frame=on_frame_cb,
+                    cancel_event=effective_cancel,
+                )
+
+                headers_committed, client_disconnected, stopped = (
+                    stream_state_fn() if stream_state_fn is not None else (False, False, False)
+                )
+                client_disconnected = bool(client_disconnected or client_gone.is_set())
+                if client_disconnected:
+                    try:
+                        ref_ck = str(slot_state.get("_refreshed_cookie") or "") or None
+                        xsrf_changed = bool(slot_state.get("graphql_xsrf")) and (
+                            slot_state.get("graphql_xsrf") != slot.state.get("graphql_xsrf")
+                        )
+                        if (ref_ck or xsrf_changed) and (
+                            use_pool or isinstance(self.server.runtime_store, _LiveRuntimeStore)
+                        ):
+                            ap.save_slot_runtime_state(
+                                slot,
+                                slot_state,
+                                cookie_str=ref_ck,
+                                persist_conversation=False,
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return {
+                        "result": result,
+                        "slot": slot,
+                        "canonical_model": canonical_model,
+                        "include_thoughts": include_thoughts,
+                        "upstream_failed": False,
+                        "client_disconnected": True,
+                    }
+
+                upstream_failed = self._upstream_failed(result) and not stopped
+                if upstream_failed:
+                    can_fo, reason = ap.classify_failover_error(result=result)
+                    if use_pool and can_fo:
+                        ap.record_account_failure(slot.name, reason)
+                        if not headers_committed and has_next:
+                            continue
+                    if not headers_committed:
+                        raise map_upstream_error_to_vertex(result)
+                else:
+                    if use_pool:
+                        ap.record_account_success(slot.name)
+                        ap.save_slot_runtime_state(
+                            slot,
+                            slot_state,
+                            cookie_str=str(slot_state.get("_refreshed_cookie") or "") or None,
+                            persist_conversation=False,
+                        )
+                    elif isinstance(self.server.runtime_store, _LiveRuntimeStore):
+                        ref_ck = str(slot_state.get("_refreshed_cookie") or "") or None
+                        if ref_ck or slot_state.get("graphql_xsrf") != slot.state.get("graphql_xsrf"):
+                            ap.save_slot_runtime_state(
+                                slot,
+                                slot_state,
+                                cookie_str=ref_ck,
+                                persist_conversation=False,
+                            )
+
                 return {
                     "result": result,
                     "slot": slot,
                     "canonical_model": canonical_model,
                     "include_thoughts": include_thoughts,
-                    "upstream_failed": False,
-                    "client_disconnected": True,
+                    "upstream_failed": upstream_failed,
+                    "client_disconnected": False,
                 }
-
-            upstream_failed = self._upstream_failed(result) and not stopped
-            if upstream_failed:
-                can_fo, reason = ap.classify_failover_error(result=result)
-                if use_pool and can_fo:
-                    ap.record_account_failure(slot.name, reason)
-                    if not headers_committed and has_next:
-                        continue
-                if not headers_committed:
-                    raise map_upstream_error_to_vertex(result)
-            else:
-                if use_pool:
-                    ap.record_account_success(slot.name)
-                    ap.save_slot_runtime_state(
-                        slot,
-                        slot_state,
-                        cookie_str=str(slot_state.get("_refreshed_cookie") or "") or None,
-                        persist_conversation=False,
-                    )
-                elif isinstance(self.server.runtime_store, _LiveRuntimeStore):
-                    ref_ck = str(slot_state.get("_refreshed_cookie") or "") or None
-                    if ref_ck or slot_state.get("graphql_xsrf") != slot.state.get("graphql_xsrf"):
-                        ap.save_slot_runtime_state(
-                            slot,
-                            slot_state,
-                            cookie_str=ref_ck,
-                            persist_conversation=False,
-                        )
-
-            return {
-                "result": result,
-                "slot": slot,
-                "canonical_model": canonical_model,
-                "include_thoughts": include_thoughts,
-                "upstream_failed": upstream_failed,
-                "client_disconnected": False,
-            }
 
         self._raise_gateway_error(protocol, 503, "UNAVAILABLE", "All candidate account slots failed.")
         return {}
@@ -2190,7 +2440,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_nonce: str,
         allowed_tool_names: set[str],
         on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
-        cancel_event: threading.Event | None = None,
+        cancel_event: threading.Event | _CompositeCancelEvent | None = None,
     ) -> dict[str, Any]:
         """执行上游 BG3 对话回合；当请求携带客户端 tools 时启用内置代码执行快切、停滞看门狗与伪工具预算自动纠偏重试。"""
         if not tool_nonce:
@@ -2410,6 +2660,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             has_tools=prep["has_tools"],
             resolve_effort_fn=_resolve_v_effort,
         )
+        if outcome.get("client_disconnected"):
+            self.close_connection = True
+            return 499
         result = outcome["result"]
         canonical_model = outcome["canonical_model"]
         include_thoughts = outcome["include_thoughts"]
@@ -2524,9 +2777,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
         def _emit_chunk(payload: dict[str, Any]) -> None:
             nonlocal first_array_item, client_disconnected
-            _commit_stream_headers()
+            if client_disconnected:
+                return
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             try:
+                _commit_stream_headers()
                 if sse:
                     self._write_http_chunk(f"data: {encoded}\r\n\r\n".encode("utf-8"), use_chunked)
                 else:
@@ -2680,6 +2935,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
         )
 
+        if client_disconnected:
+            self.close_connection = True
+            return 499
+
         try:
             if not sse:
                 self._write_http_chunk(b"\n]\n", use_chunked)
@@ -2687,6 +2946,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
             return 499
 
         if upstream_failed:
@@ -2751,6 +3011,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 has_tools=bool(prep.get("tools")),
                 resolve_effort_fn=resolve_eff_fn,
             )
+            if outcome.get("client_disconnected"):
+                self.close_connection = True
+                return 499
             result = outcome["result"]
             canonical_model = outcome["canonical_model"]
             inc_thoughts = outcome["include_thoughts"]
@@ -2996,15 +3259,18 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "code": v_err.rpc_status.lower(),
                 }
             }
+            if client_disconnected:
+                self.close_connection = True
+                return 499
             try:
-                if not client_disconnected:
-                    enc_e = json.dumps(err_chunk, ensure_ascii=False, separators=(",", ":"))
-                    self._write_http_chunk(f"data: {enc_e}\n\n".encode("utf-8"), use_chunked)
-                    self._write_http_chunk(b"data: [DONE]\n\n", use_chunked)
-                    if use_chunked:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
+                enc_e = json.dumps(err_chunk, ensure_ascii=False, separators=(",", ":"))
+                self._write_http_chunk(f"data: {enc_e}\n\n".encode("utf-8"), use_chunked)
+                self._write_http_chunk(b"data: [DONE]\n\n", use_chunked)
+                if use_chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
                 return 499
             return v_err.http_code
 
@@ -3036,13 +3302,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 client_disconnected = True
 
+        if client_disconnected:
+            self.close_connection = True
+            return 499
+
         try:
-            if not client_disconnected:
-                self._write_http_chunk(b"data: [DONE]\n\n", use_chunked)
-                if use_chunked:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
+            self._write_http_chunk(b"data: [DONE]\n\n", use_chunked)
+            if use_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
             return 499
 
         if upstream_failed:
@@ -3131,6 +3401,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 has_tools=bool(prep.get("tools")),
                 resolve_effort_fn=resolve_eff_fn,
             )
+            if outcome.get("client_disconnected"):
+                self.close_connection = True
+                return 499
             result = outcome["result"]
             canonical_model = outcome["canonical_model"]
             active_inc_thoughts = outcome["include_thoughts"]
@@ -3398,11 +3671,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             }
             _send_event("response.failed", {"response": failed_resp})
+            if client_disconnected:
+                self.close_connection = True
+                return 499
             try:
-                if not client_disconnected and use_chunked:
+                if use_chunked:
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
                 return 499
             return v_err.http_code
 
@@ -3419,11 +3696,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         final_resp["output"] = streamed_output_items
         _send_event("response.completed", {"response": final_resp})
 
+        if client_disconnected:
+            self.close_connection = True
+            return 499
+
         try:
-            if not client_disconnected and use_chunked:
+            if use_chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
             return 499
 
         if upstream_failed:
@@ -3459,6 +3741,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 has_tools=bool(prep.get("tools")),
                 resolve_effort_fn=resolve_eff_fn,
             )
+            if outcome.get("client_disconnected"):
+                self.close_connection = True
+                return 499
             result = outcome["result"]
             canonical_model = outcome["canonical_model"]
             active_inc_thoughts = outcome["include_thoughts"]
@@ -3780,11 +4065,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     },
                 },
             )
+            if client_disconnected:
+                self.close_connection = True
+                return 499
             try:
-                if not client_disconnected and use_chunked:
+                if use_chunked:
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
                 return 499
             return v_err.http_code
 
@@ -3809,11 +4098,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         _write_sse_event("message_stop", {"type": "message_stop"})
 
+        if client_disconnected:
+            self.close_connection = True
+            return 499
+
         try:
-            if not client_disconnected and use_chunked:
+            if use_chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
             return 499
 
         if upstream_failed:

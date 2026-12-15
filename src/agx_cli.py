@@ -5903,10 +5903,42 @@ def stream_gemini_turn(
         )
 
         xsrf = str(local_state.get("graphql_xsrf") or "")
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "http_status": "",
+                "summary": {},
+                "telemetry": speed_tracker.snapshot(finished=True),
+                "meta": meta,
+                "elapsed": max(0.0, time.monotonic() - turn_t0),
+                "timed_out": False,
+                "stall_timed_out": False,
+                "cancelled": True,
+                "stderr_text": "",
+                "raw_preview": "",
+                "channel": "http",
+            }
         if not xsrf and cookie_str and not allow_unauth:
             xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, "", local_state, timeout=20)
             if xsrf and on_event is not None:
                 on_event("xsrf_refreshed", xsrf)
+            if local_state.get("graphql_xsrf"):
+                state["graphql_xsrf"] = local_state["graphql_xsrf"]
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "ok": False,
+                    "http_status": "",
+                    "summary": {},
+                    "telemetry": speed_tracker.snapshot(finished=True),
+                    "meta": meta,
+                    "elapsed": max(0.0, time.monotonic() - turn_t0),
+                    "timed_out": False,
+                    "stall_timed_out": False,
+                    "cancelled": True,
+                    "stderr_text": "",
+                    "raw_preview": "",
+                    "channel": "http",
+                }
 
         def _build_headers(token: str) -> list[str]:
             eff_origin = _get_origin()
@@ -5932,24 +5964,34 @@ def stream_gemini_turn(
             stall_timeout=stall_timeout,
         )
 
-        if not cancelled and _is_xsrf_400_error(http_status, body_text) and cookie_str:
+        if (
+            not cancelled
+            and not (cancel_event is not None and cancel_event.is_set())
+            and _is_xsrf_400_error(http_status, body_text)
+            and cookie_str
+        ):
             new_xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, xsrf, local_state, timeout=20)
             if new_xsrf:
                 if on_event is not None:
                     on_event("xsrf_refreshed", new_xsrf)
-                speed_tracker = StreamSpeedTracker(time.monotonic())
-                http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
-                    url=gql_sub_url,
-                    headers=_build_headers(new_xsrf),
-                    body=body,
-                    timeout=eff_stream_to,
-                    on_frame=_tracked_on_frame,
-                    cancel_event=cancel_event,
-                    stall_timeout=stall_timeout,
-                )
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                else:
+                    speed_tracker = StreamSpeedTracker(time.monotonic())
+                    http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+                        url=gql_sub_url,
+                        headers=_build_headers(new_xsrf),
+                        body=body,
+                        timeout=eff_stream_to,
+                        on_frame=_tracked_on_frame,
+                        cancel_event=cancel_event,
+                        stall_timeout=stall_timeout,
+                    )
+            elif cancel_event is not None and cancel_event.is_set():
+                cancelled = True
 
         summary = summarize_graphql_items(items, local_state, persist_conversation=persist_conversation) if items else {}
-        if summary and not cancelled:
+        if summary and not cancelled and not (cancel_event is not None and cancel_event.is_set()):
             try:
                 import interactive_support as _isup
 
@@ -5978,6 +6020,7 @@ def stream_gemini_turn(
             state["graphql_xsrf"] = local_state["graphql_xsrf"]
 
         elapsed = max(0.0, time.monotonic() - turn_t0)
+        cancelled = bool(cancelled or (cancel_event is not None and cancel_event.is_set()))
         failed = bool(
             cancelled
             or timed_out
@@ -6012,32 +6055,37 @@ def stream_gemini_turn(
                 if refreshed_ok and new_ck:
                     state.update(new_st)
                     state["_refreshed_cookie"] = new_ck
-                    if on_event is not None:
-                        on_event("chrome_cookie_refreshed", True)
-                    return stream_gemini_turn(
-                        prompt,
-                        state,
-                        new_ck,
-                        model=model,
-                        mode_id=mode_id,
-                        effort=effort,
-                        transport=transport,
-                        feature_mode=feature_mode,
-                        routing_variant_id=routing_variant_id,
-                        conversation_id=conversation_id,
-                        parent_request_id=parent_request_id,
-                        parent_response_id=parent_response_id,
-                        dm=dm,
-                        timeout=timeout,
-                        stall_timeout=stall_timeout,
-                        allow_unauth=allow_unauth,
-                        persist_conversation=persist_conversation,
-                        attachments=attachments,
-                        on_frame=on_frame,
-                        on_event=on_event,
-                        cancel_event=cancel_event,
-                        _chrome_retried=True,
-                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                    else:
+                        if on_event is not None:
+                            on_event("chrome_cookie_refreshed", True)
+                        return stream_gemini_turn(
+                            prompt,
+                            state,
+                            new_ck,
+                            model=model,
+                            mode_id=mode_id,
+                            effort=effort,
+                            transport=transport,
+                            feature_mode=feature_mode,
+                            routing_variant_id=routing_variant_id,
+                            conversation_id=conversation_id,
+                            parent_request_id=parent_request_id,
+                            parent_response_id=parent_response_id,
+                            dm=dm,
+                            timeout=timeout,
+                            stall_timeout=stall_timeout,
+                            allow_unauth=allow_unauth,
+                            persist_conversation=persist_conversation,
+                            attachments=attachments,
+                            on_frame=on_frame,
+                            on_event=on_event,
+                            cancel_event=cancel_event,
+                            _chrome_retried=True,
+                        )
+                elif cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
             except Exception:  # noqa: BLE001
                 pass
 

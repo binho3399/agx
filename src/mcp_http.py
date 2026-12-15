@@ -56,8 +56,34 @@ DEFAULT_MCP_HTTP_HOST = "127.0.0.1"
 DEFAULT_MCP_HTTP_PORT = 18088
 DEFAULT_IDLE_TIMEOUT_MINUTES = 60
 MAX_BODY_BYTES = 512 * 1024
-MAX_SESSIONS = 64
+# Raise default headroom for local MCP gateways (e.g. BB mcp-gateway) that keep
+# multiple concurrent thread/worker sessions open; override via env if needed.
+MAX_SESSIONS = 512
 SESSION_TTL_SECONDS = 2 * 3600
+
+
+def _configured_max_sessions() -> int:
+    raw = str(os.environ.get("AGX_MCP_MAX_SESSIONS") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_SESSIONS
+
+
+def _configured_session_ttl_seconds() -> float:
+    raw = str(os.environ.get("AGX_MCP_SESSION_TTL_SECONDS") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return float(SESSION_TTL_SECONDS)
 MAX_SSE_STREAMS = 16
 SSE_KEEPALIVE_SECONDS = 15.0
 SOCKET_READ_TIMEOUT_SECONDS = 15.0
@@ -520,9 +546,9 @@ class Fail2BanLimiter:
 class McpSessionStore:
     """强绑定令牌指纹与权限 Scope 的有界 MCP 会话状态表。"""
 
-    def __init__(self, max_sessions: int = MAX_SESSIONS, ttl_sec: float = SESSION_TTL_SECONDS) -> None:
-        self.max_sessions = max_sessions
-        self.ttl_sec = ttl_sec
+    def __init__(self, max_sessions: int | None = None, ttl_sec: float | None = None) -> None:
+        self.max_sessions = _configured_max_sessions() if max_sessions is None else max_sessions
+        self.ttl_sec = _configured_session_ttl_seconds() if ttl_sec is None else ttl_sec
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
@@ -614,7 +640,10 @@ class HardenedMcpHttpServer(http.server.ThreadingHTTPServer):
     ) -> None:
         super().__init__(server_address, handler_cls)
         self.limiter = Fail2BanLimiter()
-        self.sessions = McpSessionStore()
+        self.sessions = McpSessionStore(
+            max_sessions=_configured_max_sessions(),
+            ttl_sec=_configured_session_ttl_seconds(),
+        )
         self.active_sse_lock = threading.Lock()
         self.active_sse_streams = 0
         self.total_valid_requests = 0
@@ -933,6 +962,8 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
                     "version": ms.SERVER_VERSION,
                     "scope": eff_scope,
                     "active_sessions": self.srv.sessions.count(),
+                    "max_sessions": self.srv.sessions.max_sessions,
+                    "session_ttl_seconds": int(self.srv.sessions.ttl_sec),
                     "active_bans": self.srv.limiter.active_ban_count(),
                     "started_at": self.srv.started_at_iso,
                 },
@@ -1298,7 +1329,10 @@ def run_foreground_server(
     srv.write_audit(
         "server_started",
         ip=host,
-        detail=f"listen={host}:{actual_port} readonly={cfg.get('read_only')} idle_min={idle_min}",
+        detail=(
+            f"listen={host}:{actual_port} readonly={cfg.get('read_only')} idle_min={idle_min} "
+            f"max_sessions={srv.sessions.max_sessions} session_ttl_s={int(srv.sessions.ttl_sec)}"
+        ),
     )
     if not quiet:
         p = pal or ga.AnsiPalette("auto")
@@ -1361,7 +1395,10 @@ def _print_status_card(cfg: dict[str, Any], *, show_secrets: bool, pal: Any) -> 
     print(i18n.tr(f"本地 MCP URL: {pal.model(display_urls['local_mcp'])}"))
     print(i18n.tr(f"公网 MCP URL: {pal.model(display_urls['public_mcp'])}"))
     if health:
-        print(i18n.tr(f"实时会话/封禁: 活跃会话={health.get('active_sessions', 0)} | 当前封禁IP={health.get('active_bans', 0)}"))
+        active_s = health.get("active_sessions", 0)
+        max_s = health.get("max_sessions")
+        active_disp = f"{active_s}/{max_s}" if max_s is not None else f"{active_s}"
+        print(i18n.tr(f"实时会话/封禁: 活跃会话={active_disp} | 当前封禁IP={health.get('active_bans', 0)}"))
     print(pal.meta("Tailscale Funnel 受控路径挂载（独立子路径映射，不影响本机其他端口服务）:"))
     cmd_Preview = f_cmds["funnel_path_on"] if show_secrets else f_cmds["funnel_path_on"].replace(cfg["path_secret"], sec_disp)
     print(i18n.tr(f"  开启: {cmd_Preview}"))
