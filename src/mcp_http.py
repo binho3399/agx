@@ -543,6 +543,9 @@ class Fail2BanLimiter:
             return sum(1 for r in self._table.values() if r["banned_until"] > now)
 
 
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
+
+
 class McpSessionStore:
     """强绑定令牌指纹与权限 Scope 的有界 MCP 会话状态表。"""
 
@@ -553,7 +556,11 @@ class McpSessionStore:
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def _evict_expired_unlocked(self, now: float) -> None:
-        expired = [sid for sid, s in self._sessions.items() if (now - s["updated_ts"]) > self.ttl_sec]
+        expired = [
+            sid
+            for sid, s in self._sessions.items()
+            if int(s.get("active_sse", 0)) <= 0 and (now - s["updated_ts"]) > self.ttl_sec
+        ]
         for sid in expired:
             s = self._sessions.pop(sid, None)
             if s and s.get("sse_queue") is not None:
@@ -562,12 +569,34 @@ class McpSessionStore:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _ensure_capacity_unlocked(self, *, token_fp: str) -> None:
+        while len(self._sessions) >= self.max_sessions:
+            victim_sid: str | None = None
+            for cand_sid, cand in self._sessions.items():
+                if int(cand.get("active_sse", 0)) <= 0 and hmac.compare_digest(
+                    cand["token_fp"].encode("utf-8"), token_fp.encode("utf-8")
+                ):
+                    victim_sid = cand_sid
+                    break
+            if victim_sid is None:
+                for cand_sid, cand in self._sessions.items():
+                    if int(cand.get("active_sse", 0)) <= 0:
+                        victim_sid = cand_sid
+                        break
+            if victim_sid is None:
+                raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+            evicted = self._sessions.pop(victim_sid, None)
+            if evicted and evicted.get("sse_queue") is not None:
+                try:
+                    evicted["sse_queue"].put_nowait(None)
+                except Exception:  # noqa: BLE001
+                    pass
+
     def create(self, *, token_fp: str, scope: str, transport: str) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             self._evict_expired_unlocked(now)
-            if len(self._sessions) >= self.max_sessions:
-                raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+            self._ensure_capacity_unlocked(token_fp=token_fp)
             sid = secrets.token_urlsafe(24)
             sess = {
                 "session_id": sid,
@@ -577,9 +606,75 @@ class McpSessionStore:
                 "created_ts": now,
                 "updated_ts": now,
                 "sse_queue": queue.Queue(maxsize=256),
+                "active_sse": 0,
             }
             self._sessions[sid] = sess
             return sess
+
+    def get_or_restore(
+        self,
+        sid: str,
+        *,
+        token_fp: str,
+        scope: str,
+        transport: str,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        if not isinstance(sid, str) or not sid or not _SESSION_ID_RE.fullmatch(sid):
+            return None, False
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired_unlocked(now)
+            existing = self._sessions.get(sid)
+            if existing is not None:
+                if not hmac.compare_digest(existing["token_fp"].encode("utf-8"), token_fp.encode("utf-8")):
+                    return None, False
+                existing["updated_ts"] = now
+                self._sessions.move_to_end(sid)
+                return existing, False
+            self._ensure_capacity_unlocked(token_fp=token_fp)
+            sess = {
+                "session_id": sid,
+                "token_fp": token_fp,
+                "scope": scope,
+                "transport": transport,
+                "created_ts": now,
+                "updated_ts": now,
+                "sse_queue": queue.Queue(maxsize=256),
+                "active_sse": 0,
+            }
+            self._sessions[sid] = sess
+            return sess, True
+
+    def acquire_sse(self, sid: str, *, sess: dict[str, Any] | None = None) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            cur = self._sessions.get(sid)
+            if cur is None or (sess is not None and cur is not sess):
+                return False
+            cur["active_sse"] = int(cur.get("active_sse", 0)) + 1
+            cur["updated_ts"] = now
+            self._sessions.move_to_end(sid)
+            return True
+
+    def release_sse(self, sid: str, *, sess: dict[str, Any] | None = None) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            cur = self._sessions.get(sid)
+            if cur is None or (sess is not None and cur is not sess):
+                return False
+            cur["active_sse"] = max(0, int(cur.get("active_sse", 0)) - 1)
+            cur["updated_ts"] = now
+            return True
+
+    def touch(self, sid: str, *, sess: dict[str, Any] | None = None) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            cur = self._sessions.get(sid)
+            if cur is None or (sess is not None and cur is not sess):
+                return False
+            cur["updated_ts"] = now
+            self._sessions.move_to_end(sid)
+            return True
 
     def get_verified(self, sid: str, *, token_fp: str) -> dict[str, Any] | None:
         if not sid:
@@ -907,7 +1002,11 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.srv.active_sse_streams += 1
 
+        sid = ""
+        acquired = False
         try:
+            sid = sess["session_id"]
+            acquired = self.srv.sessions.acquire_sse(sid, sess=sess)
             # SSE 长连接期间切为非阻塞等待队列心跳，防止读超时误杀空闲 SSE 流
             try:
                 self.connection.settimeout(SSE_KEEPALIVE_SECONDS + 10.0)
@@ -937,12 +1036,16 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
                     payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
                     self.wfile.write(f"event: message\ndata: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
+                    self.srv.sessions.touch(sid, sess=sess)
                 except queue.Empty:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
+                    self.srv.sessions.touch(sid, sess=sess)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
+            if acquired:
+                self.srv.sessions.release_sse(sid, sess=sess)
             with self.srv.active_sse_lock:
                 self.srv.active_sse_streams = max(0, self.srv.active_sse_streams - 1)
             self.close_connection = True
@@ -972,10 +1075,21 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if sub_route == "mcp":
             sid = str(self.headers.get("Mcp-Session-Id") or "").strip()
-            sess = self.srv.sessions.get_verified(sid, token_fp=tok_fp)
+            try:
+                sess, restored = self.srv.sessions.get_or_restore(
+                    sid,
+                    token_fp=tok_fp,
+                    scope=eff_scope,
+                    transport="streamable_http",
+                )
+            except OverflowError as exc:
+                self._send_json(429, {"error": str(exc)})
+                return
             if sess is None:
                 self._send_json(400, {"error": "Valid Mcp-Session-Id header required for GET /mcp SSE stream"})
                 return
+            if restored:
+                self.srv.write_audit("session_restored", ip=client_ip, token_fp=tok_fp)
             self.srv.write_audit("sse_mcp_open", ip=client_ip, token_fp=tok_fp)
             self._stream_sse_loop(sess)
             return
@@ -1082,10 +1196,21 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
             is_ro = eff_scope == "readonly"
         else:
             if sid_hdr:
-                sess = self.srv.sessions.get_verified(sid_hdr, token_fp=tok_fp)
+                try:
+                    sess, restored = self.srv.sessions.get_or_restore(
+                        sid_hdr,
+                        token_fp=tok_fp,
+                        scope=eff_scope,
+                        transport="streamable_http",
+                    )
+                except OverflowError as exc:
+                    self._send_json(429, {"error": str(exc)})
+                    return
                 if sess is None:
                     self._send_json(404, {"error": "Invalid, expired, or token-mismatched Mcp-Session-Id"})
                     return
+                if restored:
+                    self.srv.write_audit("session_restored", ip=client_ip, token_fp=tok_fp)
                 active_sid = sess["session_id"]
                 is_ro = sess["scope"] == "readonly" or eff_scope == "readonly"
             else:
