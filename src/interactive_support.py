@@ -590,10 +590,14 @@ def hydrate_summary_interactive_prompts(
         target_turn: dict[str, Any] | None = None
 
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             try:
                 turns = fetch_conversation_turns(cid, state, cookie_str, limit=max(3, history_limit), timeout=15)
             except Exception:  # noqa: BLE001
                 turns = []
+            if cancel_event is not None and cancel_event.is_set():
+                break
 
             target_turn = None
             for cand_t in reversed(turns):

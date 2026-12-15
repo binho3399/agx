@@ -1904,6 +1904,74 @@ def _prepare_isolated_claude_dir() -> Path:
     return iso_dir
 
 
+def _has_cli_flag(args: list[str], names: tuple[str, ...]) -> bool:
+    for arg in args:
+        if arg in names or any(arg.startswith(f"{name}=") for name in names):
+            return True
+    return False
+
+
+def _extract_cli_flag_value(args: list[str], names: tuple[str, ...]) -> str:
+    for idx, arg in enumerate(args):
+        if arg in names:
+            return args[idx + 1] if idx + 1 < len(args) else ""
+        for name in names:
+            prefix = f"{name}="
+            if arg.startswith(prefix):
+                return arg[len(prefix):]
+    return ""
+
+
+def _prepare_isolated_agy_acp_dir(
+    *,
+    app_data_dir: str = "antigravity-cli",
+    cli_dir_name: str = "",
+) -> Path:
+    """Prepare a 0700 isolated `--gemini-dir` for `agx launch agy -- acp`.
+
+    `agy acp` ignores the root `--settings` flag and reads `settings.json` from
+    `<gemini-dir>/<app-data-dir>[/<cli_dir_name>]/settings.json`. Isolating it
+    under `ga.BASE_DIR/harnesses/agy-acp` lets ACP run with `modelProvider: "gemini"`
+    against the local agx gateway without modifying `~/.gemini/antigravity-cli/settings.json`.
+    """
+    iso_dir = ga.BASE_DIR / "harnesses" / "agy-acp"
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(iso_dir, 0o700)
+
+    rel_parts = [p for p in (app_data_dir or "antigravity-cli", cli_dir_name) if p]
+    candidate = iso_dir.joinpath(*rel_parts)
+    try:
+        resolved_base = iso_dir.resolve()
+        resolved_target = candidate.resolve()
+        resolved_target.relative_to(resolved_base)
+        settings_dir = resolved_target
+    except (OSError, ValueError):
+        settings_dir = iso_dir / "antigravity-cli"
+
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(settings_dir, 0o700)
+
+    settings_file = settings_dir / "settings.json"
+    data: dict[str, Any] = {}
+    if settings_file.exists():
+        try:
+            loaded = json.loads(settings_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+
+    if data.get("modelProvider") != "gemini":
+        data["modelProvider"] = "gemini"
+        _atomic_write_user_config(
+            settings_file,
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+            enforce_mode=True,
+        )
+    return iso_dir
+
+
 def build_launch_command_and_env(
     target: str,
     extra_args: list[str],
@@ -1922,6 +1990,26 @@ def build_launch_command_and_env(
             raise FileNotFoundError(i18n.tr("未在 PATH 中找到 `agy` (Antigravity CLI)。"))
         env["GEMINI_API_KEY"] = api_key
         env["GOOGLE_GEMINI_BASE_URL"] = base_url
+        if extra_args and extra_args[0] == "acp":
+            # `agy acp` ignores the root `--settings` flag; pass an isolated `--gemini-dir`
+            # whose settings.json sets `modelProvider: "gemini"`, and clear GOOGLE_API_KEY
+            # (which agy prioritizes over GEMINI_API_KEY if set in the parent environment).
+            env.pop("GOOGLE_API_KEY", None)
+            acp_args = list(extra_args[1:])
+            cmd = [bin_path, "acp"]
+            if not _has_cli_flag(acp_args, ("--gemini-dir", "--gemini_dir")):
+                app_data_dir = (
+                    _extract_cli_flag_value(acp_args, ("--app-data-dir", "--app_data_dir"))
+                    or "antigravity-cli"
+                )
+                cli_dir_name = _extract_cli_flag_value(acp_args, ("--cli_dir_name",)) or ""
+                iso_dir = _prepare_isolated_agy_acp_dir(
+                    app_data_dir=app_data_dir,
+                    cli_dir_name=cli_dir_name,
+                )
+                cmd.extend(["--gemini-dir", str(iso_dir)])
+            cmd.extend(acp_args)
+            return cmd, env
         cmd = [bin_path, "--settings", '{"modelProvider":"gemini"}']
         if model_override:
             cmd.extend(["--model", model_override])
