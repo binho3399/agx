@@ -614,6 +614,69 @@ def build_tool_protocol_directive(
     return "\n".join(lines)
 
 
+_MD_AUTOLINK_RE = re.compile(
+    r"(?<!!)\[([^\s\[\]]+)\]\(((?:https?://|mailto:)(?:[^()\s]|\([^()\s]*\))+)\)",
+    flags=re.IGNORECASE,
+)
+
+
+def _split_url_for_autolink(raw: str) -> tuple[str, str, str]:
+    """将 URL 或裸域名拆分为 (scheme_lower, host_lower, rest) 以便比对自动链接。"""
+    if "://" in raw:
+        scheme, after = raw.split("://", 1)
+        scheme = scheme.lower()
+    else:
+        scheme = ""
+        after = raw
+    m = re.search(r"[/?#]", after)
+    if m:
+        host, rest = after[: m.start()], after[m.start() :]
+    else:
+        host, rest = after, ""
+    return scheme, host.lower(), rest
+
+
+def _is_markdown_autolink(label: str, href: str) -> bool:
+    """判断 `[label](href)` 是否为 Gemini Web 对裸 URL/域名/邮箱自动注入的 Markdown 链接。"""
+    href_l = href.lower()
+    if href_l.startswith("mailto:"):
+        addr_l = href_l[7:]
+        lbl_l = label.lower()
+        return lbl_l == href_l or lbl_l == addr_l
+
+    l_scheme, l_host, l_rest = _split_url_for_autolink(label)
+    h_scheme, h_host, h_rest = _split_url_for_autolink(href)
+    if h_scheme not in ("http", "https") or l_scheme not in ("", "http", "https"):
+        return False
+    if not l_host or l_host != h_host:
+        return False
+    return l_rest == h_rest or (l_rest == "" and h_rest == "/")
+
+
+def _strip_markdown_autolinks(text: str) -> str:
+    """将 Gemini Web 自动注入的 `[url](https://url)` 还原为原始文本，保留显式 Markdown 链接与图片。"""
+    if "](" not in text:
+        return text
+    return _MD_AUTOLINK_RE.sub(
+        lambda m: m.group(1) if _is_markdown_autolink(m.group(1), m.group(2)) else m.group(0),
+        text,
+    )
+
+
+def _sanitize_tool_arg_value(val: Any) -> Any:
+    """递归剥离工具参数值中由网页端自动注入的 Markdown 自动链接。"""
+    if isinstance(val, str):
+        return _strip_markdown_autolinks(val)
+    if isinstance(val, list):
+        return [_sanitize_tool_arg_value(item) for item in val]
+    if isinstance(val, dict):
+        return {
+            (_strip_markdown_autolinks(k) if isinstance(k, str) else k): _sanitize_tool_arg_value(v)
+            for k, v in val.items()
+        }
+    return val
+
+
 def _parse_single_tool_call_json(
     raw_inner: str,
     allowed_names: set[str] | None = None,
@@ -679,6 +742,7 @@ def _parse_single_tool_call_json(
     else:
         args_dict = {"value": raw_args}
 
+    args_dict = _sanitize_tool_arg_value(args_dict)
     args_json = json.dumps(args_dict, ensure_ascii=False, separators=(",", ":"))
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",

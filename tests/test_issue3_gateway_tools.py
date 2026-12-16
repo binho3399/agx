@@ -316,6 +316,98 @@ class Issue3GatewayToolTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_parse_tool_call_strips_gemini_markdown_autolinks_and_preserves_explicit_links(self) -> None:
+        raw_payload = json.dumps({
+            "name": "bash",
+            "arguments": {
+                "command": (
+                    "git remote add upstream [https://github.com/xsser/agx.git](https://github.com/xsser/agx.git) && "
+                    "curl -s [github.com/xsser/agx.git](https://github.com/xsser/agx.git) "
+                    "(curl [https://example.com](https://example.com/)) && "
+                    "cat [README.md](https://README.md) [src/model_bridge.py](http://src/model_bridge.py)"
+                ),
+                "urls": [
+                    "[example.com](https://example.com/)",
+                    "[HTTPS://Example.COM/Path](https://example.com/Path)",
+                    "[https://en.wikipedia.org/wiki/Python_(programming_language)](https://en.wikipedia.org/wiki/Python_(programming_language))",
+                ],
+                "nested": {
+                    "email": "Contact [dev@example.com](mailto:dev@example.com) or [mailto:ops@example.com](mailto:ops@example.com)",
+                    "markdown_keep": (
+                        "See [Docs](https://example.com), [@nguyenzap](https://github.com/nguyenzap), "
+                        "[github.com](https://github.com/xsser/agx), and "
+                        "![https://example.com/logo.png](https://example.com/logo.png)"
+                    ),
+                    "count": 3,
+                },
+            },
+        })
+        parsed = mb._parse_single_tool_call_json(raw_payload, {"bash"})
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        args = parsed["arguments"]
+        self.assertEqual(
+            args["command"],
+            "git remote add upstream https://github.com/xsser/agx.git && "
+            "curl -s github.com/xsser/agx.git "
+            "(curl https://example.com) && "
+            "cat README.md src/model_bridge.py",
+        )
+        self.assertEqual(
+            args["urls"],
+            [
+                "example.com",
+                "HTTPS://Example.COM/Path",
+                "https://en.wikipedia.org/wiki/Python_(programming_language)",
+            ],
+        )
+        self.assertEqual(args["nested"]["email"], "Contact dev@example.com or mailto:ops@example.com")
+        self.assertEqual(
+            args["nested"]["markdown_keep"],
+            "See [Docs](https://example.com), [@nguyenzap](https://github.com/nguyenzap), "
+            "[github.com](https://github.com/xsser/agx), and "
+            "![https://example.com/logo.png](https://example.com/logo.png)",
+        )
+        self.assertEqual(args["nested"]["count"], 3)
+        self.assertEqual(json.loads(parsed["arguments_json"]), args)
+
+        # Also verify stringified JSON arguments path
+        str_args_payload = json.dumps({
+            "name": "fetch",
+            "arguments": json.dumps({"url": "[https://api.github.com/repos/xsser/agx](https://api.github.com/repos/xsser/agx)"}),
+        })
+        parsed_str = mb._parse_single_tool_call_json(str_args_payload, {"fetch"})
+        self.assertIsNotNone(parsed_str)
+        assert parsed_str is not None
+        self.assertEqual(parsed_str["arguments"]["url"], "https://api.github.com/repos/xsser/agx")
+
+    def test_streaming_tool_call_parser_unwraps_autolinked_bash_command(self) -> None:
+        nonce = "abc12345"
+        open_tag, close_tag = mb.make_tool_tags(nonce)
+        parser = mb.StreamingToolCallParser(nonce, {"bash"})
+        stream = (
+            f"Running git command.\n{open_tag}"
+            '{"name":"bash","arguments":{"command":"git remote add upstream [https://github.com/xsser/agx.git](https://github.com/xsser/agx.git)"}}'
+            f"{close_tag}"
+        )
+        calls: list[dict[str, object]] = []
+        for i in range(0, len(stream), 7):
+            _, ready = parser.feed(stream[i : i + 7])
+            calls.extend(ready)
+        _, tail_calls = parser.flush()
+        calls.extend(tail_calls)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "bash")
+        self.assertEqual(
+            calls[0]["arguments"],
+            {"command": "git remote add upstream https://github.com/xsser/agx.git"},
+        )
+        self.assertEqual(
+            json.loads(str(calls[0]["arguments_json"])),
+            {"command": "git remote add upstream https://github.com/xsser/agx.git"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
