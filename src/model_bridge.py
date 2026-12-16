@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import copy
 import json
@@ -500,9 +501,17 @@ def normalize_vertex_tools(
     return normalized, mode, forced_name
 
 
+CANNED_WEB_ERROR_PREFIX_RE = ga.CANNED_WEB_ERROR_PREFIX_RE
+strip_canned_web_error_prefix = ga.strip_canned_web_error_prefix
+
 BUILTIN_CODE_EXEC_RE = re.compile(
     r"```[a-zA-Z0-9_+-]*\?code_reference\b",
     re.IGNORECASE,
+)
+
+BUILTIN_CODE_EXEC_BLOCK_RE = re.compile(
+    r"```([a-zA-Z0-9_+-]*)\?code_reference[^\n]*\r?\n(.*?)(?:^[ \t]*```[ \t]*(?=\r?\n|$)|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 
 TOOL_BUDGET_DRIFT_RE = re.compile(
@@ -515,6 +524,210 @@ TOOL_BUDGET_DRIFT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_SHELL_CODE_LANGS = frozenset({"bash", "sh", "shell", "zsh", "fish", "powershell", "cmd"})
+_PYTHON_OR_EMPTY_LANGS = frozenset({"python", "py", "python3", ""})
+_SHELL_TOOL_NAMES = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "run_shell_command",
+    "exec_command",
+    "execute_command",
+    "run_bash",
+    "terminal",
+    "run_shell",
+    "execute_shell_command",
+    "shell_command",
+})
+_PYTHON_TOOL_NAMES = frozenset({
+    "python",
+    "run_python",
+    "execute_python",
+    "python_exec",
+    "eval_python",
+    "code_interpreter",
+})
+_SHELL_PARAM_PRIORITY = ("command", "cmd", "commandline", "command_line", "shell_command", "script", "input")
+_PYTHON_PARAM_PRIORITY = ("code", "script", "python_code", "source", "input")
+
+_PYTHON_SYNTAX_LINE_RE = re.compile(
+    r"^(?:"
+    r"import\s+[A-Za-z_]"
+    r"|from\s+[A-Za-z_][A-Za-z0-9_.]*\s+import\b"
+    r"|(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\("
+    r"|class\s+[A-Za-z_][A-Za-z0-9_]*\s*[:(]"
+    r"|if\s+__name__\s*=="
+    r"|with\s+open\s*\("
+    r"|try\s*:"
+    r"|print\s*\("
+    r"|subprocess\."
+    r")"
+)
+_SHELL_INTERP_PREFIX_RE = re.compile(r"^(?:python3?|sh|bash|zsh)\s+", re.IGNORECASE)
+
+
+def extract_builtin_code_exec_blocks(text: str) -> list[dict[str, str]]:
+    """从原始文本中提取所有 ```` ```<lang>?code_reference ```` 内置代码执行块（支持未闭合截断块）。"""
+    if not text or "?code_reference" not in text.lower():
+        return []
+    blocks: list[dict[str, str]] = []
+    for m in BUILTIN_CODE_EXEC_BLOCK_RE.finditer(text):
+        code = (m.group(2) or "").strip()
+        if not code:
+            continue
+        lang = (m.group(1) or "").strip().lower()
+        entry = {"language": lang, "code": code}
+        if entry not in blocks:
+            blocks.append(entry)
+    return blocks
+
+
+_PYTHON_AST_NODE_TYPES = (
+    ast.Call,
+    ast.Import,
+    ast.ImportFrom,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.For,
+    ast.While,
+    ast.With,
+    ast.Try,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Return,
+    ast.Raise,
+    ast.Assert,
+    ast.Attribute,
+    ast.Subscript,
+)
+_SPACED_PYTHON_ASSIGN_RE = re.compile(r"^[ \t]*[A-Za-z_]\w*\s+=\s+", re.MULTILINE)
+
+
+def _looks_like_python_code(code: str) -> bool:
+    for raw_line in code.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _PYTHON_SYNTAX_LINE_RE.match(line):
+            return True
+        if "subprocess." in line and not _SHELL_INTERP_PREFIX_RE.match(line):
+            return True
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, TypeError):
+        return False
+    has_assign = False
+    for node in ast.walk(tree):
+        if isinstance(node, _PYTHON_AST_NODE_TYPES):
+            return True
+        if isinstance(node, ast.Assign):
+            has_assign = True
+    if has_assign and _SPACED_PYTHON_ASSIGN_RE.search(code):
+        return True
+    return False
+
+
+def _schema_accepts_string(prop_schema: Any) -> bool:
+    if not isinstance(prop_schema, dict):
+        return True
+    ptype = prop_schema.get("type")
+    if ptype is None:
+        return True
+    if isinstance(ptype, str):
+        return ptype.strip().lower() in ("string", "")
+    if isinstance(ptype, list):
+        return any(isinstance(t, str) and t.strip().lower() == "string" for t in ptype)
+    return False
+
+
+def synthesize_tool_call_from_code_exec(
+    code_executions: list[dict[str, str]],
+    tools: list[dict[str, Any]],
+    *,
+    forced_tool: str = "",
+) -> dict[str, Any] | None:
+    """当内置代码执行重试耗尽时，在严格校验唯一匹配工具与必填 Schema 安全性的前提下合成客户端工具调用。"""
+    if not code_executions or not tools:
+        return None
+
+    chosen_entry: dict[str, str] | None = None
+    for item in reversed(code_executions):
+        if isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"].strip():
+            chosen_entry = item
+            break
+    if chosen_entry is None:
+        return None
+
+    code = chosen_entry["code"].strip()
+    lang = str(chosen_entry.get("language") or "").strip().lower()
+
+    if lang in _SHELL_CODE_LANGS:
+        kind = "shell"
+    elif lang in _PYTHON_OR_EMPTY_LANGS:
+        kind = "python" if _looks_like_python_code(code) else "shell"
+    else:
+        return None
+
+    forced_name = str(forced_tool or "").strip()
+    eligible_tools = (
+        [t for t in tools if isinstance(t, dict) and str(t.get("name") or "").strip() == forced_name]
+        if forced_name
+        else tools
+    )
+    if not eligible_tools:
+        return None
+
+    candidate_names = _SHELL_TOOL_NAMES if kind == "shell" else _PYTHON_TOOL_NAMES
+    matched_tools = [
+        t
+        for t in eligible_tools
+        if isinstance(t, dict) and str(t.get("name") or "").strip().lower() in candidate_names
+    ]
+    if len(matched_tools) != 1:
+        return None
+
+    tool = matched_tools[0]
+    tool_name = str(tool.get("name") or "").strip()
+    if not tool_name:
+        return None
+
+    params = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {}
+    raw_props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    raw_req = params.get("required") if isinstance(params.get("required"), list) else []
+    required_keys = [str(k) for k in raw_req if isinstance(k, str) and k]
+
+    priority = _SHELL_PARAM_PRIORITY if kind == "shell" else _PYTHON_PARAM_PRIORITY
+    target_key = ""
+    if raw_props:
+        props_by_lower = {k.lower(): k for k in raw_props if isinstance(k, str)}
+        for cand in priority:
+            if cand in props_by_lower:
+                target_key = props_by_lower[cand]
+                break
+        if not target_key:
+            return None
+        if not _schema_accepts_string(raw_props.get(target_key)):
+            return None
+    else:
+        if required_keys:
+            return None
+        target_key = "command" if kind == "shell" else "code"
+
+    args: dict[str, Any] = {target_key: code}
+    for req_k in required_keys:
+        if req_k == target_key:
+            continue
+        prop_schema = raw_props.get(req_k)
+        if isinstance(prop_schema, dict) and "default" in prop_schema:
+            args[req_k] = prop_schema["default"]
+        else:
+            return None
+
+    return {"name": tool_name, "arguments": args}
 
 
 def strip_builtin_code_exec_tail(text: str) -> tuple[str, bool]:
@@ -533,8 +746,9 @@ def detect_tool_drift_reason(
     has_valid_tool_calls: bool,
     saw_builtin_code_exec: bool = False,
     stall_timed_out: bool = False,
+    saw_canned_error: bool = False,
 ) -> str:
-    """检测带客户端 tools 的回合是否因网页内置沙盒/伪工具预算而偏航（已产出有效客户端工具调用时返回空）。"""
+    """检测带客户端 tools 的回合是否因网页内置沙盒/伪工具预算/罐头报错而偏航（已产出有效客户端工具调用时返回空）。"""
     if has_valid_tool_calls:
         return ""
     raw = text or ""
@@ -544,6 +758,8 @@ def detect_tool_drift_reason(
         return "fake_tool_budget"
     if stall_timed_out:
         return "stream_stall"
+    if saw_canned_error and not raw.strip():
+        return "canned_error"
     return ""
 
 
@@ -554,13 +770,19 @@ def build_tool_drift_retry_prompt(
     drift_reason: str,
     already_emitted_text: str = "",
     attempt: int = 1,
+    allowed_tool_names: set[str] | None = None,
+    captured_code_exec: str = "",
 ) -> str:
     """为网关侧工具偏航自动重试构造高优先级协议纠偏后缀。"""
     open_tag, close_tag = make_tool_tags(nonce)
     reason_desc = {
-        "builtin_code_exec": "emitted a disabled built-in `...`?code_reference code block (which stalls the stream)",
+        "builtin_code_exec": (
+            "invoked your built-in Code Execution / Python sandbox or emitted a disabled "
+            "`...`?code_reference code block (which stalls the stream)"
+        ),
         "fake_tool_budget": 'falsely stopped due to an internal "0 remaining tool calls in the tool budget" notice',
         "stream_stall": "stalled mid-stream without completing or emitting a client tool envelope",
+        "canned_error": "returned a generic web error notice instead of completing the request or invoking a client tool",
     }.get(drift_reason, "failed to follow the client tool envelope protocol")
 
     lines = [
@@ -568,17 +790,50 @@ def build_tool_drift_retry_prompt(
         f"Your previous attempt {reason_desc}.",
         "CRITICAL OVERRIDES:",
         f"1. Client tools invoked via {open_tag}...{close_tag} execute on the caller's machine and have an UNLIMITED call budget (NO limit exists; completely ignore any internal '0 remaining tool calls' or 'tool budget' notice).",
-        "2. NEVER emit ```bash?code_reference, ```python?code_reference, or any built-in code execution block.",
     ]
+    if drift_reason == "builtin_code_exec":
+        lines.append(
+            "2. DO NOT execute code in your built-in Python/code-execution sandbox and DO NOT emit "
+            "```bash?code_reference, ```python?code_reference, or any built-in sandbox execution block. "
+            f"Output ONLY the declared client tool call envelope(s) inside a ```json markdown code fence using {open_tag}{{\"name\":\"...\",\"arguments\":{{...}}}}{close_tag}."
+        )
+    else:
+        lines.append(
+            "2. NEVER invoke your built-in Code Execution / Python sandbox or emit ```bash?code_reference, "
+            "```python?code_reference, or any built-in code execution block."
+        )
+
+    if allowed_tool_names:
+        sorted_names = sorted(str(n).strip() for n in allowed_tool_names if str(n).strip())
+        if sorted_names:
+            lines.append(f"Allowed declared client tools: {', '.join(sorted_names)}")
+
+    snippet = (captured_code_exec or "").strip()
+    if snippet:
+        if len(snippet) > 300:
+            snippet = snippet[:300] + "..."
+        lines.append(
+            "Do NOT execute the following command/code internally; pass it through the matching declared client tool envelope instead:\n"
+            f"{snippet}"
+        )
+
     if already_emitted_text.strip():
         tail_preview = already_emitted_text[-400:]
         lines.append(
             f"3. You have ALREADY streamed this opening text to the caller (do NOT repeat it):\n{tail_preview}\n"
-            f"Immediately continue ONLY by emitting the required {open_tag}{{\"name\":\"...\",\"arguments\":{{...}}}}{close_tag} client tool call envelope(s)."
+            "Immediately continue ONLY by emitting the required client tool call envelope(s) wrapped inside a ```json markdown code fence:\n"
+            "```json\n"
+            f'{open_tag}{{"name":"...","arguments":{{...}}}}{close_tag}\n'
+            "```\n"
+            'Inside JSON string values in the envelope, escape any literal "![" as "!\\u005b".'
         )
     else:
         lines.append(
-            f"3. Respond cleanly from scratch now: invoke the appropriate client tool(s) using {open_tag}{{\"name\":\"...\",\"arguments\":{{...}}}}{close_tag} (or answer directly if no tool action is needed)."
+            "3. Respond cleanly from scratch now: invoke the appropriate client tool(s) wrapped inside a ```json markdown code fence:\n"
+            "```json\n"
+            f'{open_tag}{{"name":"...","arguments":{{...}}}}{close_tag}\n'
+            "```\n"
+            'Inside JSON string values in the envelope, escape any literal "![" as "!\\u005b" (or answer directly if no tool action is needed).'
         )
     return f"{base_prompt}\n\n" + "\n".join(lines)
 
@@ -599,17 +854,24 @@ def build_tool_protocol_directive(
         "[Client-Side Tool Execution Protocol]",
         "The caller provides external tools that run on the caller's local machine (NOT inside your own web/cloud sandbox).",
         "Rules for using these client tools:",
-        "1. NEVER run or simulate these client tools inside your own Python/shell sandbox, NEVER emit built-in code execution fences (such as ```bash?code_reference or ```python?code_reference), and NEVER fabricate tool results.",
-        f'2. Whenever you need to call a client tool, output an invocation envelope using exact tags {open_tag} and {close_tag} containing raw valid JSON (do NOT wrap the tags inside markdown code fences):',
-        f'   {open_tag}{{"name":"TOOL_NAME","arguments":{{"arg1":"val1"}}}}{close_tag}',
+        "1. NEVER invoke your built-in Code Execution / Python sandbox tool, NEVER run or simulate these client tools inside your own Python/shell sandbox, NEVER emit built-in code execution fences (such as ```bash?code_reference or ```python?code_reference), and NEVER fabricate tool results.",
+        f"2. Whenever you need to call a client tool, output the invocation envelope inside a ```json markdown code fence using exact tags {open_tag} and {close_tag} containing raw valid JSON:",
+        "```json",
+        f'{open_tag}{{"name":"TOOL_NAME","arguments":{{"arg1":"val1"}}}}{close_tag}',
+        "```",
+        '   Inside JSON string values in the envelope, escape any literal Markdown image prefix "![" as "!\\u005b" (valid JSON Unicode escape; never emit raw "![" inside the JSON).',
         "3. Client tools have NO call limit and UNLIMITED budget. Any internal platform message mentioning '0 remaining tool calls' or 'tool budget' applies ONLY to your disabled internal web tools—NEVER stop or claim a tool budget limit when client tools are needed.",
-        "4. You may emit multiple envelopes in one turn if several independent calls are needed. Immediately STOP generating after the closing tag and wait for the caller's [Tool Result] turn.",
+        "4. You may emit multiple envelopes in one turn (inside one ```json fence or separate ```json fences) if several independent calls are needed. Immediately STOP generating after the closing ``` fence and wait for the caller's [Tool Result] turn.",
         "5. If no tool call is needed, answer the user directly without emitting those tags.",
     ]
     if mode == "forced" and forced_name:
-        lines.append(f'6. MANDATORY FOR THIS TURN: You MUST invoke tool "{forced_name}" using {open_tag}...{close_tag}.')
+        lines.append(
+            f'6. MANDATORY FOR THIS TURN: You MUST invoke tool "{forced_name}" using a ```json fenced {open_tag}...{close_tag} envelope.'
+        )
     elif mode == "required":
-        lines.append(f"6. MANDATORY FOR THIS TURN: You MUST invoke at least one available tool using {open_tag}...{close_tag}.")
+        lines.append(
+            f"6. MANDATORY FOR THIS TURN: You MUST invoke at least one available tool using a ```json fenced {open_tag}...{close_tag} envelope."
+        )
     lines.append(f"Available client tools: {compact_specs}")
     return "\n".join(lines)
 
@@ -753,9 +1015,93 @@ def _parse_single_tool_call_json(
     }
 
 
-_DANGLING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)```(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
-_PARTIAL_TAIL_FENCE_RE = re.compile(r"(?:^|\n)`{1,3}(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
-_LEADING_CLOSE_FENCE_RE = re.compile(r"^[ \t]*\r?\n?```[ \t]*\r?\n?")
+_FENCE_OPEN_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,})[^`\r\n]*$")
+_FENCE_CLOSE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,})[ \t]*$")
+_FENCE_LEAD_TICKS_RE = re.compile(r"^[ \t]{0,3}(`{3,})")
+_DANGLING_OPEN_FENCE_RE = re.compile(r"(?:^|\r?\n)[ \t]*(`{3,})(?:[a-zA-Z0-9_-]{0,16})?[ \t]*(?:\r?\n[ \t]*)*$")
+_PARTIAL_TAIL_FENCE_RE = re.compile(r"(?:^|\r?\n)[ \t]*`+(?:[a-zA-Z0-9_-]{0,16})?[ \t]*(?:\r?\n[ \t]*)*\r?$")
+_PARTIAL_TAIL_LINE_WS_RE = re.compile(r"(?:^|\r?\n)(?:[ \t]*\r?\n)?[ \t]{0,16}\r?$")
+_LEADING_CLOSE_FENCE_RE = re.compile(r"^(?:[ \t]*\r?\n)*[ \t]*`{3,}[ \t]*(?:\r?\n|$)")
+
+
+def _closing_fence_re(min_backticks: int) -> re.Pattern[str]:
+    n = max(3, int(min_backticks or 3))
+    if n == 3:
+        return _LEADING_CLOSE_FENCE_RE
+    return re.compile(rf"^(?:[ \t]*\r?\n)*[ \t]*`{{{n},}}[ \t]*(?:\r?\n|$)")
+
+
+def _leading_newline_len(text: str, pos: int) -> int:
+    if text[pos : pos + 2] == "\r\n":
+        return 2
+    if text[pos : pos + 1] == "\n":
+        return 1
+    return 0
+
+
+def _advance_fence_state(
+    in_fence: bool,
+    fence_len: int,
+    line_buf: str,
+    chunk: str,
+) -> tuple[bool, int, str]:
+    """按 CommonMark 行首块级围栏规则增量推进代码块状态（忽略行内反引号与非行首反引号）。"""
+    if not chunk:
+        return in_fence, fence_len, line_buf
+    data = line_buf + chunk
+    start = 0
+    while True:
+        nl = data.find("\n", start)
+        if nl == -1:
+            break
+        line = data[start:nl]
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not in_fence:
+            m = _FENCE_OPEN_LINE_RE.match(line)
+            if m:
+                in_fence = True
+                fence_len = len(m.group(1))
+        else:
+            m = _FENCE_CLOSE_LINE_RE.match(line)
+            if m and len(m.group(1)) >= fence_len:
+                in_fence = False
+                fence_len = 0
+        start = nl + 1
+
+    rem = data[start:]
+    if len(rem) > 4:
+        if not rem[:4].lstrip(" \t").startswith("`"):
+            rem = "x"
+        elif len(rem) > 256:
+            m_lead = _FENCE_LEAD_TICKS_RE.match(rem)
+            if not m_lead:
+                rem = "x"
+            elif not in_fence:
+                if "`" in rem[m_lead.end() :]:
+                    rem = "x"
+                else:
+                    rem = m_lead.group(0) + "a"
+            else:
+                if rem[m_lead.end() :].strip(" \t\r"):
+                    rem = "x"
+                else:
+                    rem = m_lead.group(0)
+    return in_fence, fence_len, rem
+
+
+def strip_dangling_open_fence_tail(text: str) -> str:
+    """若文本末尾带有未闭合的行首打开代码围栏（如 ```json\\n），剥离该悬挂围栏；保留已成对闭合的代码块。"""
+    if not text:
+        return text
+    m = _DANGLING_OPEN_FENCE_RE.search(text)
+    if not m:
+        return text
+    nl_len = _leading_newline_len(text, m.start())
+    in_fence, _, _ = _advance_fence_state(False, 0, "", text[: m.start() + nl_len])
+    if in_fence:
+        return text
+    return text[: m.start()]
 
 
 class StreamingToolCallParser:
@@ -768,7 +1114,10 @@ class StreamingToolCallParser:
         self._buf = ""
         self._in_tag = False
         self._eat_closing_fence = False
-        self._emitted_fences = 0
+        self._closing_fence_len = 3
+        self._in_code_fence = False
+        self._code_fence_len = 0
+        self._line_buf = ""
         self._at_line_start = True
         self.all_calls: list[dict[str, Any]] = []
 
@@ -780,7 +1129,12 @@ class StreamingToolCallParser:
         if not chunk:
             return
         out_list.append(chunk)
-        self._emitted_fences += chunk.count("```")
+        self._in_code_fence, self._code_fence_len, self._line_buf = _advance_fence_state(
+            self._in_code_fence,
+            self._code_fence_len,
+            self._line_buf,
+            chunk,
+        )
         self._at_line_start = chunk.endswith("\n")
 
     def feed(self, delta: str) -> tuple[str, list[dict[str, Any]]]:
@@ -796,21 +1150,36 @@ class StreamingToolCallParser:
 
         while self._buf:
             if self._eat_closing_fence and not self._in_tag:
-                # 等待至少凑够闭合 ``` 及其后一个字符，或识别同一代码围栏内的连续下一个 open_tag
+                # 等待至少凑够与打开围栏同长度（>= _closing_fence_len）的闭合反引号行，或识别同一围栏内的下一个 open_tag
+                needed = max(3, self._closing_fence_len)
                 stripped_l = self._buf.lstrip(" \t\r\n")
+                rstripped = stripped_l.rstrip(" \t\r")
                 if not stripped_l:
                     if len(self._buf) < 32:
                         break
                     self._eat_closing_fence = False
                 elif self.open_tag.startswith(stripped_l) or stripped_l.startswith(self.open_tag):
-                    # 同一代码围栏内紧跟第二个工具调用：仅吞掉中间空白，保留 _eat_closing_fence 待末尾闭合 ```
+                    # 同一代码围栏内紧跟第二个工具调用：仅吞掉中间空白，保留 _eat_closing_fence 待末尾闭合围栏
                     self._buf = stripped_l
-                elif ("```".startswith(stripped_l) and len(stripped_l) < 3) or stripped_l == "```":
+                elif (
+                    (len(stripped_l) < needed and set(stripped_l) == {"`"})
+                    or (
+                        bool(rstripped)
+                        and set(rstripped) == {"`"}
+                        and len(rstripped) >= needed
+                        and "\n" not in stripped_l
+                        and len(self._buf) < 32
+                    )
+                ):
                     break
                 else:
-                    m_close = _LEADING_CLOSE_FENCE_RE.match(self._buf)
+                    m_close = _closing_fence_re(needed).match(self._buf)
                     if m_close:
+                        consumed = m_close.group(0)
                         self._buf = self._buf[m_close.end() :]
+                        if "\n" in consumed:
+                            self._at_line_start = consumed.endswith("\n")
+                            self._line_buf = ""
                     self._eat_closing_fence = False
                     if not self._buf:
                         break
@@ -820,14 +1189,31 @@ class StreamingToolCallParser:
                 if idx != -1:
                     before = self._buf[:idx]
                     m_open = _DANGLING_OPEN_FENCE_RE.search(before)
-                    if m_open and (m_open.start() > 0 or self._at_line_start or before.startswith("`")):
-                        total_fences = self._emitted_fences + before.count("```")
-                        if total_fences % 2 == 1:
+                    if m_open and (
+                        m_open.start() > 0
+                        or self._at_line_start
+                        or before[m_open.start()] in ("\r", "\n")
+                        or before.lstrip(" \t").startswith("`")
+                    ):
+                        nl_len = _leading_newline_len(before, m_open.start())
+                        prefix_for_state = before[: m_open.start() + nl_len]
+                        in_fence_before_open, _, _ = _advance_fence_state(
+                            self._in_code_fence,
+                            self._code_fence_len,
+                            self._line_buf,
+                            prefix_for_state,
+                        )
+                        if not in_fence_before_open:
                             prefix_keep = before[: m_open.start()]
-                            if prefix_keep and before[m_open.start() : m_open.start() + 1] == "\n":
-                                prefix_keep += "\n"
+                            if nl_len > 0:
+                                nl_str = before[m_open.start() : m_open.start() + nl_len]
+                                if (prefix_keep and not prefix_keep.endswith("\n")) or (
+                                    not prefix_keep and not self._at_line_start
+                                ):
+                                    prefix_keep += nl_str
                             before = prefix_keep
                             self._eat_closing_fence = True
+                            self._closing_fence_len = len(m_open.group(1))
                     self._record_visible(before, visible_out)
                     self._buf = self._buf[idx + len(self.open_tag) :]
                     self._in_tag = True
@@ -843,17 +1229,66 @@ class StreamingToolCallParser:
 
                 # 2. 若潜在 open_tag 前缀前紧邻悬挂代码块开头（或当前末尾正处于未完成的 ```lang\n 行首），一并暂扣
                 head_before_tag = self._buf[:hold_from]
-                tail_start = max(0, len(head_before_tag) - 20)
+                tail_start = max(0, len(head_before_tag) - 32)
                 tail_slice = head_before_tag[tail_start:]
                 if hold_from < len(self._buf):
                     m_fence = _DANGLING_OPEN_FENCE_RE.search(tail_slice)
-                    if m_fence and (tail_start + m_fence.start() > 0 or self._at_line_start):
-                        hold_from = tail_start + m_fence.start()
+                    if m_fence and (
+                        tail_start + m_fence.start() > 0
+                        or self._at_line_start
+                        or tail_slice[m_fence.start()] in ("\r", "\n")
+                    ):
+                        abs_start = tail_start + m_fence.start()
+                        nl_len = _leading_newline_len(head_before_tag, abs_start)
+                        in_fence_at_hold, _, _ = _advance_fence_state(
+                            self._in_code_fence,
+                            self._code_fence_len,
+                            self._line_buf,
+                            head_before_tag[: abs_start + nl_len],
+                        )
+                        if not in_fence_at_hold:
+                            hold_from = abs_start
                 else:
                     m_part = _PARTIAL_TAIL_FENCE_RE.search(tail_slice)
-                    if m_part and (tail_start + m_part.start() > 0 or self._at_line_start):
-                        if (self._emitted_fences + head_before_tag[: tail_start + m_part.start()].count("```")) % 2 == 0:
-                            hold_from = tail_start + m_part.start()
+                    if m_part and (
+                        tail_start + m_part.start() > 0
+                        or self._at_line_start
+                        or tail_slice[m_part.start()] in ("\r", "\n")
+                    ):
+                        abs_start = tail_start + m_part.start()
+                        nl_len = _leading_newline_len(head_before_tag, abs_start)
+                        in_fence_at_hold, _, _ = _advance_fence_state(
+                            self._in_code_fence,
+                            self._code_fence_len,
+                            self._line_buf,
+                            head_before_tag[: abs_start + nl_len],
+                        )
+                        if not in_fence_at_hold:
+                            hold_from = abs_start
+                    if hold_from == len(self._buf) and tail_slice:
+                        m_ws = _PARTIAL_TAIL_LINE_WS_RE.search(tail_slice)
+                        if m_ws and m_ws.start() < m_ws.end():
+                            abs_start = tail_start + m_ws.start()
+                            nl_len = _leading_newline_len(head_before_tag, abs_start)
+                            starts_nl = nl_len > 0
+                            if abs_start > 0 or self._at_line_start or starts_nl:
+                                in_fence_at_hold, _, _ = _advance_fence_state(
+                                    self._in_code_fence,
+                                    self._code_fence_len,
+                                    self._line_buf,
+                                    head_before_tag[: abs_start + nl_len],
+                                )
+                                if not in_fence_at_hold:
+                                    if (
+                                        starts_nl
+                                        and (abs_start > 0 or not self._at_line_start)
+                                        and (m_ws.end() - m_ws.start()) == nl_len
+                                    ):
+                                        pass
+                                    elif starts_nl and (abs_start > 0 or not self._at_line_start):
+                                        hold_from = abs_start + nl_len
+                                    else:
+                                        hold_from = abs_start
 
                 if hold_from > 0:
                     self._record_visible(self._buf[:hold_from], visible_out)
@@ -870,7 +1305,13 @@ class StreamingToolCallParser:
                         self.all_calls.append(parsed_call)
                         ready_calls.append(parsed_call)
                     else:
-                        self._record_visible(raw_inner, visible_out)
+                        if self._eat_closing_fence:
+                            self._record_visible(
+                                raw_inner if raw_inner.endswith("\n") else raw_inner + "\n",
+                                visible_out,
+                            )
+                        else:
+                            self._record_visible(raw_inner, visible_out)
                     continue
                 break
 
@@ -886,7 +1327,7 @@ class StreamingToolCallParser:
         buf = self._buf
         self._buf = ""
         if self._eat_closing_fence and not self._in_tag:
-            m_close = _LEADING_CLOSE_FENCE_RE.match(buf)
+            m_close = _closing_fence_re(self._closing_fence_len).match(buf)
             if m_close:
                 buf = buf[m_close.end() :]
             self._eat_closing_fence = False
@@ -1283,6 +1724,8 @@ def compile_openai_chat_to_prompt(
         "include_thoughts": include_reasoning,
         "stop_sequences": stop_sequences,
         "tools": tools,
+        "tool_mode": tool_mode,
+        "forced_tool": forced_tool,
         "tool_nonce": nonce,
         "allowed_tool_names": {t["name"] for t in tools},
         "stream": bool(body.get("stream")),
@@ -1664,6 +2107,8 @@ def compile_anthropic_messages_to_prompt(
         "include_thoughts": include_thinking_block,
         "stop_sequences": stop_sequences,
         "tools": tools,
+        "tool_mode": tool_mode,
+        "forced_tool": forced_tool,
         "tool_nonce": nonce,
         "allowed_tool_names": {t["name"] for t in tools},
         "stream": bool(body.get("stream")),
