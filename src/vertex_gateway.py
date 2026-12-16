@@ -1401,6 +1401,31 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "x-goog-user-project, x-agx-effort, x-agx-transport, x-agx-feature-mode, "
             "x-agx-conversation-id, x-agx-account",
         )
+        self.send_header(
+            "Access-Control-Expose-Headers",
+            "X-Agx-Actual-Model, X-Agx-Resolved-Category, X-Agx-Transport",
+        )
+
+    def _record_attribution_from_mapping(self, mapping: Any) -> None:
+        if not isinstance(mapping, dict):
+            return
+        attr_m = str(mapping.get("modelAttributionName") or "").strip()
+        if attr_m:
+            self._last_actual_model = attr_m
+        res_cat = str(mapping.get("resolvedModeCategory") or "").strip()
+        if res_cat:
+            self._last_resolved_category = res_cat
+
+    def _add_agx_attribution_headers(self) -> None:
+        actual = str(getattr(self, "_last_actual_model", "") or "").strip()
+        resolved_cat = str(getattr(self, "_last_resolved_category", "") or "").strip()
+        transport = str(getattr(self, "_last_transport", "") or "").strip()
+        if actual:
+            self.send_header("X-Agx-Actual-Model", actual)
+        if resolved_cat:
+            self.send_header("X-Agx-Resolved-Category", resolved_cat)
+        if transport:
+            self.send_header("X-Agx-Transport", transport)
 
     def _is_pool_routing_enabled(self) -> bool:
         return bool(
@@ -1458,6 +1483,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         self.send_response(status_code)
         self._add_cors_headers()
+        if status_code == 200:
+            self._add_agx_attribution_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         if force_close:
@@ -1565,6 +1592,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         status_code = 200
         model_label = ""
         action_label = ""
+        self._last_actual_model = ""
+        self._last_resolved_category = ""
+        self._last_effort = ""
+        self._last_transport = ""
 
         with self.server.stats_lock:
             self.server.total_requests += 1
@@ -1799,6 +1830,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "method": method,
                     "path": parsed_url.path,
                     "model": model_label,
+                    "actual_model": self._last_actual_model,
+                    "resolved_category": self._last_resolved_category,
+                    "effort": self._last_effort,
+                    "transport": self._last_transport,
                     "action": action_label,
                     "status": status_code,
                     "elapsed": round(elapsed, 2),
@@ -2066,13 +2101,28 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
 
+            self._last_actual_model = ""
+            self._last_resolved_category = ""
+            self._last_effort = effort
+            self._last_transport = transport or ""
+
             on_frame_cb: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
             cancel_ev: threading.Event | None = None
             stream_state_fn: Callable[[], tuple[bool, bool, bool]] | None = None
             if make_stream_hooks_fn is not None:
-                on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
+                raw_on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
                     canonical_model, include_thoughts
                 )
+
+                def _attribution_on_frame(
+                    snap: dict[str, Any],
+                    raw_ev: dict[str, Any],
+                    _cb: Callable[[dict[str, Any], dict[str, Any]], None] = raw_on_frame_cb,
+                ) -> None:
+                    self._record_attribution_from_mapping(snap)
+                    _cb(snap, raw_ev)
+
+                on_frame_cb = _attribution_on_frame
 
             result = self._run_guarded_upstream_turn(
                 prompt=prompt,
@@ -2090,6 +2140,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 on_frame=on_frame_cb,
                 cancel_event=cancel_ev,
             )
+            if isinstance(result, dict):
+                self._record_attribution_from_mapping(result.get("summary"))
+                ch = str(result.get("channel") or "").strip()
+                if ch:
+                    self._last_transport = ch
 
             headers_committed, client_disconnected, stopped = (
                 stream_state_fn() if stream_state_fn is not None else (False, False, False)
@@ -2507,6 +2562,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_response(200)
             self._add_cors_headers()
+            self._add_agx_attribution_headers()
             if sse:
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             else:
@@ -2831,6 +2887,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_response(200)
             self._add_cors_headers()
+            self._add_agx_attribution_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
@@ -3176,6 +3233,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not headers_committed:
                     self.send_response(200)
                     self._add_cors_headers()
+                    self._add_agx_attribution_headers()
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("X-Accel-Buffering", "no")
@@ -3539,6 +3597,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not headers_committed:
                     self.send_response(200)
                     self._add_cors_headers()
+                    self._add_agx_attribution_headers()
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("X-Accel-Buffering", "no")
@@ -4436,7 +4495,14 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
     def _print_access_log(entry: dict[str, Any]) -> None:
         st = int(entry.get("status", 200))
         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
-        mdl = f" [{entry['model']}]" if entry.get("model") else ""
+        req_mdl = str(entry.get("model") or "").strip()
+        actual_mdl = str(entry.get("actual_model") or "").strip()
+        if req_mdl and actual_mdl:
+            mdl = f" [{req_mdl} -> {actual_mdl}]"
+        elif req_mdl:
+            mdl = f" [{req_mdl}]"
+        else:
+            mdl = ""
         print(
             f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s)",
             flush=True,
