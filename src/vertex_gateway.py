@@ -2001,6 +2001,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_nonce: str,
         allowed_tool_names: set[str],
         has_tools: bool,
+        tools: list[dict[str, Any]] | None = None,
+        forced_tool: str = "",
         resolve_effort_fn: Callable[[str], tuple[str, bool]],
         make_stream_hooks_fn: Callable[
             [str, bool],
@@ -2137,6 +2139,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 attachments=attachments or None,
                 tool_nonce=tool_nonce,
                 allowed_tool_names=allowed_tool_names,
+                tools=tools,
+                forced_tool=forced_tool,
                 on_frame=on_frame_cb,
                 cancel_event=cancel_ev,
             )
@@ -2211,6 +2215,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "prompt": prompt,
             "media_items": media_items,
             "stop_sequences": stop_sequences,
+            "tools": v_tools,
+            "tool_mode": v_tool_mode,
+            "forced_tool": v_forced_tool,
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
             "has_tools": bool(v_tools),
@@ -2244,10 +2251,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         attachments: list[dict[str, Any]] | None,
         tool_nonce: str,
         allowed_tool_names: set[str],
+        tools: list[dict[str, Any]] | None = None,
+        forced_tool: str = "",
         on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """执行上游 BG3 对话回合；当请求携带客户端 tools 时启用内置代码执行快切、停滞看门狗与伪工具预算自动纠偏重试。"""
+        """执行上游 BG3 对话回合；当请求携带客户端 tools 时启用内置代码执行快切、罐头报错过滤、停滞看门狗与自动纠偏重试。"""
         if not tool_nonce:
             return ga.stream_gemini_turn(
                 prompt,
@@ -2267,13 +2276,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 cancel_event=cancel_event,
             )
 
-        open_tag, _ = mb.make_tool_tags(tool_nonce)
+        open_tag, close_tag = mb.make_tool_tags(tool_nonce)
         stall_budget = min(float(max(1, int(self.server.upstream_timeout))), GW_TOOL_STALL_TIMEOUT)
         cur_prompt = prompt
         cur_feature_mode = feature_mode
         committed_prefix = ""
+        last_streamed_text = ""
         last_result: dict[str, Any] = {}
         last_drift_reason = ""
+        last_code_execs: list[dict[str, str]] = []
+
+        def _sanitize_stream_tail(text: str, *, is_terminal: bool) -> str:
+            if is_terminal or not text:
+                return text
+            if open_tag and open_tag in text:
+                last_open = text.rfind(open_tag)
+                last_close = text.rfind(close_tag) if close_tag else -1
+                if last_open > last_close:
+                    text = text[:last_open]
+            return mb.strip_dangling_open_fence_tail(text)
 
         for attempt in range(GW_TOOL_MAX_DRIFT_RETRIES + 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -2282,50 +2303,107 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             drift_cancel = threading.Event()
             comp_cancel = _CompositeCancelEvent(cancel_event, drift_cancel)
             saw_code_exec = False
+            saw_canned_error = False
+            attempt_code_execs: list[dict[str, str]] = []
             gate_released = bool(committed_prefix)
             buffered_snap: dict[str, Any] | None = None
             buffered_raw: dict[str, Any] = {}
             latest_clean_attempt_text = ""
 
-            def _guarded_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
-                nonlocal saw_code_exec, gate_released, buffered_snap, buffered_raw, latest_clean_attempt_text
-                if on_frame is None or (cancel_event is not None and cancel_event.is_set()):
+            def _emit_to_client(out_snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
+                nonlocal last_streamed_text
+                if on_frame is None:
                     return
+                sent_txt = str(out_snap.get("text") or "")
+                if gate_released and sent_txt and len(sent_txt) >= len(last_streamed_text):
+                    last_streamed_text = sent_txt
+                on_frame(out_snap, raw_ev)
+
+            def _record_code_execs(items: Any) -> None:
+                if not isinstance(items, list):
+                    return
+                for ce in items:
+                    if not isinstance(ce, dict):
+                        continue
+                    code_val = ce.get("code")
+                    if isinstance(code_val, str) and code_val.strip():
+                        entry = {
+                            "language": str(ce.get("language") or "").strip().lower(),
+                            "code": code_val.strip(),
+                        }
+                        if entry not in attempt_code_execs:
+                            attempt_code_execs.append(entry)
+
+            def _guarded_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
+                nonlocal saw_code_exec, saw_canned_error, gate_released, buffered_snap, buffered_raw, latest_clean_attempt_text
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                _record_code_execs(snap.get("code_executions"))
+                if snap.get("canned_error"):
+                    saw_canned_error = True
                 raw_txt = str(snap.get("text") or "")
-                clean_txt, had_code_exec = mb.strip_builtin_code_exec_tail(raw_txt)
+                stripped_txt, canned_hit = mb.strip_canned_web_error_prefix(raw_txt)
+                if canned_hit:
+                    saw_canned_error = True
+                if "?code_reference" in stripped_txt.lower():
+                    _record_code_execs(mb.extract_builtin_code_exec_blocks(stripped_txt))
+                clean_txt, had_code_exec = mb.strip_builtin_code_exec_tail(stripped_txt)
                 if clean_txt:
                     latest_clean_attempt_text = clean_txt
 
                 if had_code_exec:
                     saw_code_exec = True
-                    if gate_released:
-                        patched_snap = dict(snap)
-                        patched_snap["text"] = committed_prefix + clean_txt
-                        on_frame(patched_snap, raw_ev)
-                    else:
-                        patched_snap = dict(snap)
-                        patched_snap["text"] = ""
-                        if patched_snap.get("thoughts") or patched_snap.get("responseId"):
-                            on_frame(patched_snap, raw_ev)
-                        buffered_snap = dict(snap)
-                        buffered_snap["text"] = clean_txt
-                        buffered_raw = raw_ev
+                    if on_frame is not None:
+                        if gate_released:
+                            patched_snap = dict(snap)
+                            patched_snap["text"] = committed_prefix + _sanitize_stream_tail(clean_txt, is_terminal=False)
+                            _emit_to_client(patched_snap, raw_ev)
+                        else:
+                            patched_snap = dict(snap)
+                            patched_snap["text"] = ""
+                            if patched_snap.get("thoughts") or patched_snap.get("responseId"):
+                                on_frame(patched_snap, raw_ev)
+                            buffered_snap = dict(snap)
+                            buffered_snap["text"] = clean_txt
+                            buffered_raw = raw_ev
                     drift_cancel.set()
                     return
 
+                if on_frame is None:
+                    return
+
+                is_terminal = str(snap.get("phase") or "") in ga.TERMINAL_PHASES
+
                 if not gate_released:
-                    has_envelope_start = open_tag in clean_txt
+                    has_envelope_start = bool(
+                        open_tag
+                        and close_tag
+                        and (open_tag in clean_txt)
+                        and (close_tag in clean_txt)
+                        and (clean_txt.rfind(close_tag) > clean_txt.find(open_tag))
+                    )
+                    has_unclosed_tag = bool(
+                        open_tag
+                        and (open_tag in clean_txt)
+                        and (not close_tag or clean_txt.rfind(open_tag) > clean_txt.rfind(close_tag))
+                    )
+                    trailing_fence_tail = bool(
+                        clean_txt.rstrip().endswith("`")
+                        or mb._PARTIAL_TAIL_FENCE_RE.search(clean_txt[-48:])
+                        or re.search(r"(?:^|\r?\n)[ \t]*`{3,}[^\r\n]*$", clean_txt[-64:])
+                    )
                     safe_long_prose = (
                         len(clean_txt) >= GW_TOOL_PRECOMMIT_CHARS
+                        and not has_unclosed_tag
                         and not mb.TOOL_BUDGET_DRIFT_RE.search(clean_txt)
-                        and not clean_txt.rstrip().endswith("`")
+                        and not trailing_fence_tail
                     )
                     if has_envelope_start or safe_long_prose:
                         gate_released = True
                         buffered_snap = None
                         out_snap = dict(snap)
-                        out_snap["text"] = committed_prefix + clean_txt
-                        on_frame(out_snap, raw_ev)
+                        out_snap["text"] = committed_prefix + _sanitize_stream_tail(clean_txt, is_terminal=is_terminal)
+                        _emit_to_client(out_snap, raw_ev)
                     else:
                         buffered_snap = dict(snap)
                         buffered_snap["text"] = clean_txt
@@ -2337,8 +2415,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 out_snap = dict(snap)
-                out_snap["text"] = committed_prefix + clean_txt
-                on_frame(out_snap, raw_ev)
+                out_snap["text"] = committed_prefix + _sanitize_stream_tail(clean_txt, is_terminal=is_terminal)
+                _emit_to_client(out_snap, raw_ev)
 
             res = ga.stream_gemini_turn(
                 cur_prompt,
@@ -2355,7 +2433,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 allow_unauth=self.server.allow_unauth_upstream,
                 persist_conversation=False,
                 attachments=attachments,
-                on_frame=_guarded_on_frame if on_frame is not None else None,
+                on_frame=_guarded_on_frame,
                 cancel_event=comp_cancel,  # type: ignore[arg-type]
             )
             last_result = res
@@ -2365,17 +2443,34 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
             summary = dict(res.get("summary") or {})
             res["summary"] = summary
+            _record_code_execs(summary.get("code_executions"))
+            if summary.get("canned_error"):
+                saw_canned_error = True
+
             raw_final_text = str(summary.get("text") or latest_clean_attempt_text or "")
-            clean_final_text, summary_had_code_exec = mb.strip_builtin_code_exec_tail(raw_final_text)
+            stripped_final_text, summary_canned_hit = mb.strip_canned_web_error_prefix(raw_final_text)
+            if summary_canned_hit:
+                saw_canned_error = True
+            if "?code_reference" in stripped_final_text.lower():
+                _record_code_execs(mb.extract_builtin_code_exec_blocks(stripped_final_text))
+            if attempt_code_execs:
+                last_code_execs = list(attempt_code_execs)
+
+            clean_final_text, summary_had_code_exec = mb.strip_builtin_code_exec_tail(stripped_final_text)
             if summary_had_code_exec:
                 saw_code_exec = True
             combined_text = committed_prefix + clean_final_text
             summary["text"] = combined_text
+            if combined_text.strip():
+                summary["canned_error"] = ""
 
             probe = mb.StreamingToolCallParser(tool_nonce, allowed_tool_names)
             _, c1 = probe.feed(clean_final_text)
             _, c2 = probe.flush()
             has_valid_calls = bool(c1 or c2)
+
+            if attempt_code_execs and not has_valid_calls and not clean_final_text.strip():
+                saw_code_exec = True
 
             # 若本轮在漂移前已成功产出合法客户端工具调用信封，裁掉漂移尾部后直接视为成功交付
             if has_valid_calls and (drift_cancel.is_set() or saw_code_exec):
@@ -2392,6 +2487,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 has_valid_tool_calls=has_valid_calls,
                 saw_builtin_code_exec=saw_code_exec,
                 stall_timed_out=bool(res.get("stall_timed_out") or res.get("incomplete_stream")),
+                saw_canned_error=saw_canned_error,
             )
 
             if not drift_reason:
@@ -2403,6 +2499,52 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
             last_drift_reason = drift_reason
             if attempt >= GW_TOOL_MAX_DRIFT_RETRIES:
+                if drift_reason == "builtin_code_exec" and tools and last_code_execs:
+                    synth = mb.synthesize_tool_call_from_code_exec(
+                        last_code_execs,
+                        tools,
+                        forced_tool=forced_tool,
+                    )
+                    if synth is not None:
+                        env_str = (
+                            f"{open_tag}"
+                            f"{json.dumps(synth, ensure_ascii=False, separators=(',', ':'))}"
+                            f"{close_tag}"
+                        )
+                        if gate_released:
+                            base_text = _sanitize_stream_tail(combined_text, is_terminal=False)
+                            if on_frame is not None and last_streamed_text and not base_text.startswith(last_streamed_text):
+                                base_text = last_streamed_text
+                        else:
+                            base_text = _sanitize_stream_tail(clean_final_text, is_terminal=False)
+                        if base_text and not base_text.endswith(("\n", " ")):
+                            synth_text = f"{base_text}\n{env_str}"
+                        else:
+                            synth_text = f"{base_text}{env_str}"
+                        summary["text"] = synth_text
+                        summary["canned_error"] = ""
+                        res["ok"] = True
+                        res["cancelled"] = False
+                        res["timed_out"] = False
+                        res["incomplete_stream"] = False
+                        phases = list(summary.get("phases") or [])
+                        if not phases or phases[-1] != "COMPLETED":
+                            phases.append("COMPLETED")
+                            summary["phases"] = phases
+                        if on_frame is not None:
+                            final_snap = (
+                                dict(buffered_snap)
+                                if buffered_snap is not None
+                                else {
+                                    "responseId": summary.get("responseId") or "",
+                                    "thoughts": list(summary.get("thoughts") or []),
+                                    "phase": "COMPLETED",
+                                }
+                            )
+                            final_snap["text"] = synth_text
+                            final_snap["phase"] = "COMPLETED"
+                            on_frame(final_snap, buffered_raw)
+                        return res
                 break
 
             if (
@@ -2416,17 +2558,27 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 cur_prompt = prompt
                 continue
 
-            if gate_released and clean_final_text:
-                committed_prefix = combined_text
-                if not committed_prefix.endswith(("\n", " ")):
+            if gate_released and (clean_final_text or last_streamed_text):
+                candidate = _sanitize_stream_tail(combined_text, is_terminal=False)
+                if on_frame is not None and last_streamed_text and not candidate.startswith(last_streamed_text):
+                    candidate = last_streamed_text
+                committed_prefix = candidate
+                if committed_prefix and not committed_prefix.endswith(("\n", " ")):
                     committed_prefix += "\n"
 
+            captured_preview = (
+                attempt_code_execs[-1]["code"]
+                if attempt_code_execs
+                else (last_code_execs[-1]["code"] if drift_reason == "builtin_code_exec" and last_code_execs else "")
+            )
             cur_prompt = mb.build_tool_drift_retry_prompt(
                 prompt,
                 nonce=tool_nonce,
                 drift_reason=drift_reason,
                 already_emitted_text=committed_prefix,
                 attempt=attempt + 1,
+                allowed_tool_names=allowed_tool_names,
+                captured_code_exec=captured_preview,
             )
 
         # 重试耗尽仍发生漂移或看门狗停滞：显式标记上游失败以便返回清晰 502/504 而非交付残缺伪预算文本
@@ -2475,6 +2627,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
             has_tools=prep["has_tools"],
+            tools=prep.get("tools"),
+            forced_tool=str(prep.get("forced_tool") or ""),
             resolve_effort_fn=_resolve_v_effort,
         )
         result = outcome["result"]
@@ -2482,17 +2636,18 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         include_thoughts = outcome["include_thoughts"]
 
         summary = result["summary"]
-        answer_text = str(summary.get("text") or "")
-        if prep["stop_sequences"]:
-            sf = StopSequenceFilter(prep["stop_sequences"])
-            answer_text = sf.push(answer_text) + sf.flush()
+        raw_answer = str(summary.get("text") or "")
         thought_text = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
 
         tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
-        vis1, calls1 = tc_parser.feed(answer_text)
+        vis1, calls1 = tc_parser.feed(raw_answer)
         vis2, calls2 = tc_parser.flush()
         clean_text = vis1 + vis2
         tool_calls = calls1 + calls2
+        if prep["stop_sequences"]:
+            sf = StopSequenceFilter(prep["stop_sequences"])
+            clean_text = sf.push(clean_text) + sf.flush()
+        answer_text = clean_text + "".join(tc["arguments_json"] for tc in tool_calls)
 
         parts: list[dict[str, Any]] = []
         if include_thoughts and thought_text:
@@ -2636,16 +2791,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if active_inc_thoughts and thought_delta:
                     parts.append({"text": thought_delta, "thought": True})
                 if text_delta:
-                    filtered = stop_filter.push(text_delta)
-                    if filtered:
-                        vis_delta, ready_calls = tc_parser.feed(filtered)
-                        if vis_delta:
-                            emitted_answer_parts.append(vis_delta)
-                            parts.append({"text": vis_delta})
-                        for tc in ready_calls:
-                            parts.append({"functionCall": {"id": tc["id"], "name": tc["name"], "args": tc["arguments"]}})
-                    if stop_filter.stopped:
-                        cancel_event.set()
+                    vis_delta, ready_calls = tc_parser.feed(text_delta)
+                    if vis_delta:
+                        filtered = stop_filter.push(vis_delta)
+                        if filtered:
+                            emitted_answer_parts.append(filtered)
+                            parts.append({"text": filtered})
+                        if stop_filter.stopped:
+                            cancel_event.set()
+                    for tc in ready_calls:
+                        parts.append({"functionCall": {"id": tc["id"], "name": tc["name"], "args": tc["arguments"]}})
                 if parts:
                     _emit_chunk(
                         build_vertex_generate_response(
@@ -2669,6 +2824,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
             has_tools=prep["has_tools"],
+            tools=prep.get("tools"),
+            forced_tool=str(prep.get("forced_tool") or ""),
             resolve_effort_fn=_resolve_v_effort,
             make_stream_hooks_fn=_make_v_hooks,
         )
@@ -2684,38 +2841,42 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         if summary.get("responseId"):
             response_id = str(summary["responseId"])
 
-        tail_raw_parts: list[str] = []
+        tail_vis_parts: list[str] = []
+        tail_tool_calls: list[dict[str, Any]] = []
+        tail_text = ""
         if not stop_filter.stopped:
             summary_text = str(summary.get("text") or "")
             if summary_text:
                 _, rem_delta = tracker.next_deltas({"text": summary_text})
                 if rem_delta:
-                    filtered_rem = stop_filter.push(rem_delta)
-                    if filtered_rem:
-                        tail_raw_parts.append(filtered_rem)
-            flushed = stop_filter.flush()
-            if flushed:
-                tail_raw_parts.append(flushed)
-            if not tracker.emitted_text and not tail_raw_parts and summary_text and not stop_filter.stopped:
-                sf2 = StopSequenceFilter(prep["stop_sequences"])
-                fallback_out = sf2.push(summary_text) + sf2.flush()
-                if fallback_out:
-                    tail_raw_parts.append(fallback_out)
-
-        tail_vis_parts: list[str] = []
-        tail_tool_calls: list[dict[str, Any]] = []
-        raw_tail_joined = "".join(tail_raw_parts)
-        if raw_tail_joined:
-            v1, c1 = tc_parser.feed(raw_tail_joined)
-            if v1:
-                tail_vis_parts.append(v1)
-            tail_tool_calls.extend(c1)
-        v2, c2 = tc_parser.flush()
-        if v2:
-            tail_vis_parts.append(v2)
-        tail_tool_calls.extend(c2)
-
-        tail_text = "".join(tail_vis_parts)
+                    v1, c1 = tc_parser.feed(rem_delta)
+                    if v1:
+                        tail_vis_parts.append(v1)
+                    tail_tool_calls.extend(c1)
+            v2, c2 = tc_parser.flush()
+            if v2:
+                tail_vis_parts.append(v2)
+            tail_tool_calls.extend(c2)
+            if (
+                not tracker.emitted_text
+                and not tail_vis_parts
+                and not tail_tool_calls
+                and not tc_parser.all_calls
+                and summary_text
+            ):
+                tc_fb = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+                fb_v1, fb_c1 = tc_fb.feed(summary_text)
+                fb_v2, fb_c2 = tc_fb.flush()
+                if fb_v1 + fb_v2:
+                    tail_vis_parts.append(fb_v1 + fb_v2)
+                fb_calls = fb_c1 + fb_c2
+                if fb_calls:
+                    tc_parser.all_calls.extend(fb_calls)
+                    tail_tool_calls.extend(fb_calls)
+            raw_tail_vis = "".join(tail_vis_parts)
+            if raw_tail_vis:
+                tail_text += stop_filter.push(raw_tail_vis)
+            tail_text += stop_filter.flush()
         if tail_text:
             emitted_answer_parts.append(tail_text)
 
@@ -2817,6 +2978,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
                 has_tools=bool(prep.get("tools")),
+                tools=prep.get("tools"),
+                forced_tool=str(prep.get("forced_tool") or ""),
                 resolve_effort_fn=resolve_eff_fn,
             )
             result = outcome["result"]
@@ -2827,9 +2990,6 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if summary.get("responseId"):
                 chat_id = f"chatcmpl-{summary['responseId']}"
             raw_answer = str(summary.get("text") or "")
-            if prep["stop_sequences"]:
-                sf = StopSequenceFilter(prep["stop_sequences"])
-                raw_answer = sf.push(raw_answer) + sf.flush()
             thought_text = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
 
             tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
@@ -2837,6 +2997,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             v2, c2 = tc_parser.flush()
             clean_text = v1 + v2
             tool_calls = c1 + c2
+            if prep["stop_sequences"]:
+                sf = StopSequenceFilter(prep["stop_sequences"])
+                clean_text = sf.push(clean_text) + sf.flush()
 
             msg_obj: dict[str, Any] = {
                 "role": "assistant",
@@ -2980,16 +3143,16 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     if active_inc_thoughts:
                         _emit_delta({"reasoning_content": thought_delta})
                 if text_delta:
-                    filtered = stop_filter.push(text_delta)
-                    if filtered:
-                        vis_delta, ready_calls = tc_parser.feed(filtered)
-                        if vis_delta:
-                            emitted_answer_parts.append(vis_delta)
-                            _emit_delta({"content": vis_delta})
-                        if ready_calls:
-                            _emit_tool_calls(ready_calls)
-                    if stop_filter.stopped:
-                        cancel_event.set()
+                    vis_delta, ready_calls = tc_parser.feed(text_delta)
+                    if vis_delta:
+                        filtered = stop_filter.push(vis_delta)
+                        if filtered:
+                            emitted_answer_parts.append(filtered)
+                            _emit_delta({"content": filtered})
+                        if stop_filter.stopped:
+                            cancel_event.set()
+                    if ready_calls:
+                        _emit_tool_calls(ready_calls)
 
             return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
 
@@ -3004,6 +3167,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
             has_tools=bool(prep.get("tools")),
+            tools=prep.get("tools"),
+            forced_tool=str(prep.get("forced_tool") or ""),
             resolve_effort_fn=resolve_eff_fn,
             make_stream_hooks_fn=_make_oai_chat_hooks,
         )
@@ -3022,38 +3187,48 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 emitted_thought_parts.append(full_t)
                 _emit_delta({"reasoning_content": full_t})
 
-        tail_raw: list[str] = []
+        tail_vis: list[str] = []
+        tail_calls: list[dict[str, Any]] = []
         if not stop_filter.stopped:
             summary_text = str(summary.get("text") or "")
             if summary_text:
                 _, rem_delta = tracker.next_deltas({"text": summary_text})
                 if rem_delta:
-                    f_rem = stop_filter.push(rem_delta)
-                    if f_rem:
-                        tail_raw.append(f_rem)
-            flushed = stop_filter.flush()
-            if flushed:
-                tail_raw.append(flushed)
-            if not tracker.emitted_text and not tail_raw and summary_text and not stop_filter.stopped:
-                sf2 = StopSequenceFilter(prep["stop_sequences"])
-                fb = sf2.push(summary_text) + sf2.flush()
-                if fb:
-                    tail_raw.append(fb)
+                    v1, c1 = tc_parser.feed(rem_delta)
+                    if v1:
+                        tail_vis.append(v1)
+                    tail_calls.extend(c1)
+            v2, c2 = tc_parser.flush()
+            if v2:
+                tail_vis.append(v2)
+            tail_calls.extend(c2)
+            if (
+                not tracker.emitted_text
+                and not tail_vis
+                and not tail_calls
+                and not tc_parser.all_calls
+                and summary_text
+            ):
+                tc_fb = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+                fb_v1, fb_c1 = tc_fb.feed(summary_text)
+                fb_v2, fb_c2 = tc_fb.flush()
+                if fb_v1 + fb_v2:
+                    tail_vis.append(fb_v1 + fb_v2)
+                fb_calls = fb_c1 + fb_c2
+                if fb_calls:
+                    tc_parser.all_calls.extend(fb_calls)
+                    tail_calls.extend(fb_calls)
 
-        raw_joined = "".join(tail_raw)
-        if raw_joined:
-            v1, c1 = tc_parser.feed(raw_joined)
-            if v1:
-                emitted_answer_parts.append(v1)
-                _emit_delta({"content": v1})
-            if c1:
-                _emit_tool_calls(c1)
-        v2, c2 = tc_parser.flush()
-        if v2:
-            emitted_answer_parts.append(v2)
-            _emit_delta({"content": v2})
-        if c2:
-            _emit_tool_calls(c2)
+            vis_joined = "".join(tail_vis)
+            filtered_tail = ""
+            if vis_joined:
+                filtered_tail += stop_filter.push(vis_joined)
+            filtered_tail += stop_filter.flush()
+            if filtered_tail:
+                emitted_answer_parts.append(filtered_tail)
+                _emit_delta({"content": filtered_tail})
+            if tail_calls:
+                _emit_tool_calls(tail_calls)
 
         if upstream_failed:
             v_err = map_upstream_error_to_vertex(result)
@@ -3198,6 +3373,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
                 has_tools=bool(prep.get("tools")),
+                tools=prep.get("tools"),
+                forced_tool=str(prep.get("forced_tool") or ""),
                 resolve_effort_fn=resolve_eff_fn,
             )
             result = outcome["result"]
@@ -3205,14 +3382,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             active_inc_thoughts = outcome["include_thoughts"]
             summary = result["summary"]
             raw_answer = str(summary.get("text") or "")
-            if prep["stop_sequences"]:
-                sf = StopSequenceFilter(prep["stop_sequences"])
-                raw_answer = sf.push(raw_answer) + sf.flush()
             thought_text = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
             tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
             v1, c1 = tc_parser.feed(raw_answer)
             v2, c2 = tc_parser.flush()
-            self._send_json(200, _build_full_response_payload(v1 + v2, thought_text, c1 + c2))
+            clean_text = v1 + v2
+            if prep["stop_sequences"]:
+                sf = StopSequenceFilter(prep["stop_sequences"])
+                clean_text = sf.push(clean_text) + sf.flush()
+            self._send_json(200, _build_full_response_payload(clean_text, thought_text, c1 + c2))
             return 200
 
         # OpenAI Responses SSE 流式模式
@@ -3380,15 +3558,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if t_d:
                     _emit_thought(t_d)
                 if a_d:
-                    filtered = stop_filter.push(a_d)
-                    if filtered:
-                        vis_d, r_calls = tc_parser.feed(filtered)
-                        if vis_d:
-                            _emit_text(vis_d)
-                        if r_calls:
-                            _emit_fcalls(r_calls)
-                    if stop_filter.stopped:
-                        cancel_event.set()
+                    vis_d, r_calls = tc_parser.feed(a_d)
+                    if vis_d:
+                        filtered = stop_filter.push(vis_d)
+                        if filtered:
+                            _emit_text(filtered)
+                        if stop_filter.stopped:
+                            cancel_event.set()
+                    if r_calls:
+                        _emit_fcalls(r_calls)
 
             return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
 
@@ -3403,6 +3581,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
             has_tools=bool(prep.get("tools")),
+            tools=prep.get("tools"),
+            forced_tool=str(prep.get("forced_tool") or ""),
             resolve_effort_fn=resolve_eff_fn,
             make_stream_hooks_fn=_make_oai_resp_hooks,
         )
@@ -3420,36 +3600,47 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if ft:
                 _emit_thought(ft)
 
-        tail_raw: list[str] = []
+        tail_vis: list[str] = []
+        tail_calls: list[dict[str, Any]] = []
         if not stop_filter.stopped:
             summary_text = str(summary.get("text") or "")
             if summary_text:
                 _, rem_delta = tracker.next_deltas({"text": summary_text})
                 if rem_delta:
-                    fr = stop_filter.push(rem_delta)
-                    if fr:
-                        tail_raw.append(fr)
-            fl = stop_filter.flush()
-            if fl:
-                tail_raw.append(fl)
-            if not tracker.emitted_text and not tail_raw and summary_text and not stop_filter.stopped:
-                sf2 = StopSequenceFilter(prep["stop_sequences"])
-                fb = sf2.push(summary_text) + sf2.flush()
-                if fb:
-                    tail_raw.append(fb)
+                    v1, c1 = tc_parser.feed(rem_delta)
+                    if v1:
+                        tail_vis.append(v1)
+                    tail_calls.extend(c1)
+            v2, c2 = tc_parser.flush()
+            if v2:
+                tail_vis.append(v2)
+            tail_calls.extend(c2)
+            if (
+                not tracker.emitted_text
+                and not tail_vis
+                and not tail_calls
+                and not tc_parser.all_calls
+                and summary_text
+            ):
+                tc_fb = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+                fb_v1, fb_c1 = tc_fb.feed(summary_text)
+                fb_v2, fb_c2 = tc_fb.flush()
+                if fb_v1 + fb_v2:
+                    tail_vis.append(fb_v1 + fb_v2)
+                fb_calls = fb_c1 + fb_c2
+                if fb_calls:
+                    tc_parser.all_calls.extend(fb_calls)
+                    tail_calls.extend(fb_calls)
 
-        rj = "".join(tail_raw)
-        if rj:
-            v1, c1 = tc_parser.feed(rj)
-            if v1:
-                _emit_text(v1)
-            if c1:
-                _emit_fcalls(c1)
-        v2, c2 = tc_parser.flush()
-        if v2:
-            _emit_text(v2)
-        if c2:
-            _emit_fcalls(c2)
+            vis_joined = "".join(tail_vis)
+            filtered_tail = ""
+            if vis_joined:
+                filtered_tail += stop_filter.push(vis_joined)
+            filtered_tail += stop_filter.flush()
+            if filtered_tail:
+                _emit_text(filtered_tail)
+            if tail_calls:
+                _emit_fcalls(tail_calls)
 
         if upstream_failed:
             _close_reasoning_if_open()
@@ -3527,6 +3718,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
                 has_tools=bool(prep.get("tools")),
+                tools=prep.get("tools"),
+                forced_tool=str(prep.get("forced_tool") or ""),
                 resolve_effort_fn=resolve_eff_fn,
             )
             result = outcome["result"]
@@ -3535,12 +3728,6 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
             summary = result["summary"]
             raw_answer = str(summary.get("text") or "")
-            matched_stop_seq: str | None = None
-            if prep["stop_sequences"]:
-                sf = StopSequenceFilter(prep["stop_sequences"])
-                raw_answer = sf.push(raw_answer) + sf.flush()
-                if sf.stopped:
-                    matched_stop_seq = sf.matched_sequence
             thought_text = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
 
             tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
@@ -3548,6 +3735,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             v2, c2 = tc_parser.flush()
             clean_text = v1 + v2
             tool_calls = c1 + c2
+            matched_stop_seq: str | None = None
+            if prep["stop_sequences"]:
+                sf = StopSequenceFilter(prep["stop_sequences"])
+                clean_text = sf.push(clean_text) + sf.flush()
+                if sf.stopped:
+                    matched_stop_seq = sf.matched_sequence
 
             content_blocks: list[dict[str, Any]] = []
             if active_inc_thoughts and thought_text:
@@ -3767,15 +3960,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if t_d:
                     _emit_thinking_delta(t_d)
                 if a_d:
-                    filtered = stop_filter.push(a_d)
-                    if filtered:
-                        vis_d, r_calls = tc_parser.feed(filtered)
-                        if vis_d:
-                            _emit_text_delta(vis_d)
-                        if r_calls:
-                            _emit_tool_use_blocks(r_calls)
-                    if stop_filter.stopped:
-                        cancel_event.set()
+                    vis_d, r_calls = tc_parser.feed(a_d)
+                    if vis_d:
+                        filtered = stop_filter.push(vis_d)
+                        if filtered:
+                            _emit_text_delta(filtered)
+                        if stop_filter.stopped:
+                            cancel_event.set()
+                    if r_calls:
+                        _emit_tool_use_blocks(r_calls)
 
             return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
 
@@ -3790,6 +3983,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
             has_tools=bool(prep.get("tools")),
+            tools=prep.get("tools"),
+            forced_tool=str(prep.get("forced_tool") or ""),
             resolve_effort_fn=resolve_eff_fn,
             make_stream_hooks_fn=_make_anth_hooks,
         )
@@ -3807,36 +4002,47 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if ft:
                 _emit_thinking_delta(ft)
 
-        tail_raw: list[str] = []
+        tail_vis: list[str] = []
+        tail_calls: list[dict[str, Any]] = []
         if not stop_filter.stopped:
             summary_text = str(summary.get("text") or "")
             if summary_text:
                 _, rem_delta = tracker.next_deltas({"text": summary_text})
                 if rem_delta:
-                    fr = stop_filter.push(rem_delta)
-                    if fr:
-                        tail_raw.append(fr)
-            fl = stop_filter.flush()
-            if fl:
-                tail_raw.append(fl)
-            if not tracker.emitted_text and not tail_raw and summary_text and not stop_filter.stopped:
-                sf2 = StopSequenceFilter(prep["stop_sequences"])
-                fb = sf2.push(summary_text) + sf2.flush()
-                if fb:
-                    tail_raw.append(fb)
+                    v1, c1 = tc_parser.feed(rem_delta)
+                    if v1:
+                        tail_vis.append(v1)
+                    tail_calls.extend(c1)
+            v2, c2 = tc_parser.flush()
+            if v2:
+                tail_vis.append(v2)
+            tail_calls.extend(c2)
+            if (
+                not tracker.emitted_text
+                and not tail_vis
+                and not tail_calls
+                and not tc_parser.all_calls
+                and summary_text
+            ):
+                tc_fb = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+                fb_v1, fb_c1 = tc_fb.feed(summary_text)
+                fb_v2, fb_c2 = tc_fb.flush()
+                if fb_v1 + fb_v2:
+                    tail_vis.append(fb_v1 + fb_v2)
+                fb_calls = fb_c1 + fb_c2
+                if fb_calls:
+                    tc_parser.all_calls.extend(fb_calls)
+                    tail_calls.extend(fb_calls)
 
-        rj = "".join(tail_raw)
-        if rj:
-            v1, c1 = tc_parser.feed(rj)
-            if v1:
-                _emit_text_delta(v1)
-            if c1:
-                _emit_tool_use_blocks(c1)
-        v2, c2 = tc_parser.flush()
-        if v2:
-            _emit_text_delta(v2)
-        if c2:
-            _emit_tool_use_blocks(c2)
+            vis_joined = "".join(tail_vis)
+            filtered_tail = ""
+            if vis_joined:
+                filtered_tail += stop_filter.push(vis_joined)
+            filtered_tail += stop_filter.flush()
+            if filtered_tail:
+                _emit_text_delta(filtered_tail)
+            if tail_calls:
+                _emit_tool_use_blocks(tail_calls)
 
         if upstream_failed:
             _close_active_block()

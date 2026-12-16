@@ -375,6 +375,8 @@ def needs_card_hydration(summary: dict[str, Any]) -> bool:
         return False
     raw_text = str(summary.get("text") or "")
     stripped = raw_text.strip()
+    if summary.get("canned_error") and not stripped:
+        return False
     if not stripped:
         return True
     if ACTION_CARD_URL_RE.search(raw_text):
@@ -607,6 +609,11 @@ def hydrate_summary_interactive_prompts(
                 target_turn = turns[-1]
 
             if target_turn is not None:
+                raw_turn_text = str(target_turn.get("assistant_text") or "")
+                cleaned_turn_text, turn_canned = ga.strip_canned_web_error_prefix(raw_turn_text)
+                if turn_canned and not summary.get("canned_error"):
+                    summary["canned_error"] = turn_canned
+
                 t_thoughts = [str(x) for x in (target_turn.get("thoughts") or []) if x]
                 if t_thoughts:
                     cur_th = list(summary.get("thoughts") or [])
@@ -624,8 +631,9 @@ def hydrate_summary_interactive_prompts(
                                     "thoughts": cur_th,
                                     "thought_headers": [],
                                     "status_updates": [],
-                                    "text": str(target_turn.get("assistant_text") or ""),
-                                    "phase": "COMPLETED" if target_turn.get("assistant_text") else "STREAMING",
+                                    "text": cleaned_turn_text,
+                                    "canned_error": turn_canned,
+                                    "phase": "COMPLETED" if cleaned_turn_text.strip() else "STREAMING",
                                     "errors": [],
                                     "modelAttributionName": "",
                                     "resolvedModeCategory": "",
@@ -636,7 +644,7 @@ def hydrate_summary_interactive_prompts(
                             pass
 
                 has_done_payload = bool(
-                    (target_turn.get("assistant_text") or "").strip()
+                    cleaned_turn_text.strip()
                     or has_blocking_prompt(target_turn.get("interactive_prompts") or [])
                 )
                 if not stream_cut_midflight or has_done_payload:
@@ -654,6 +662,11 @@ def hydrate_summary_interactive_prompts(
                 time.sleep(3.0)
 
         if target_turn is not None:
+            raw_turn_text = str(target_turn.get("assistant_text") or "")
+            cleaned_turn_text, turn_canned = ga.strip_canned_web_error_prefix(raw_turn_text)
+            if turn_canned and not summary.get("canned_error"):
+                summary["canned_error"] = turn_canned
+
             card_prompts = [
                 p for p in (target_turn.get("interactive_prompts") or [])
                 if p.get("kind") in ("questionnaire", "action_card")
@@ -662,8 +675,8 @@ def hydrate_summary_interactive_prompts(
                 summary["interactive_prompts"] = card_prompts + [
                     p for p in prompts if p.get("kind") not in ("questionnaire", "action_card")
                 ]
-            if not summary.get("text") and target_turn.get("assistant_text"):
-                summary["text"] = str(target_turn["assistant_text"])
+            if not summary.get("text") and cleaned_turn_text.strip():
+                summary["text"] = cleaned_turn_text
                 d_txt, more_xml = extract_prompts_from_text(summary["text"])
                 summary["display_text"] = d_txt
                 if more_xml and not any(p.get("kind") == "elicitations" for p in summary["interactive_prompts"]):
