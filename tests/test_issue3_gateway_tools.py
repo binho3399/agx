@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
 import sys
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -407,6 +410,278 @@ class Issue3GatewayToolTests(unittest.TestCase):
             json.loads(str(calls[0]["arguments_json"])),
             {"command": "git remote add upstream https://github.com/xsser/agx.git"},
         )
+
+    def test_webchannel_noop_does_not_reset_stall_timeout(self) -> None:
+        """Pure WebChannel NOOP heartbeats must not extend stall_timeout on a ROUTED-only hang."""
+        routed_payload = json.dumps({
+            "data": {"generate": {"phase": "ROUTED", "conversationId": "c_1", "requestId": "r_1"}}
+        })
+        frame1 = json.dumps([[3, [{"subscriptionId": "1", "event": {"payloadJson": routed_payload}}]]])
+        noop_frame = json.dumps([[4, ["noop"]]])
+        wc_chunk1 = f"{len(frame1)}\n{frame1}".encode("utf-8")
+        wc_noop = f"{len(noop_frame)}\n{noop_frame}".encode("utf-8")
+
+        class _FakePipeProc:
+            def __init__(self) -> None:
+                r_fd, w_fd = os.pipe()
+                self._w_fd = w_fd
+                self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+                self._stop = threading.Event()
+                self._writer = threading.Thread(target=self._feed, daemon=True)
+                self._writer.start()
+
+            def _feed(self) -> None:
+                try:
+                    os.write(self._w_fd, wc_chunk1)
+                    # Emit NOOP every 0.1s while stall_timeout=0.35s; deadline must NOT be extended by NOOPs.
+                    for _ in range(12):
+                        if self._stop.wait(0.1):
+                            break
+                        os.write(self._w_fd, wc_noop)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(self._w_fd)
+                    except OSError:
+                        pass
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                self._stop.set()
+                self.returncode = -15
+
+            def kill(self) -> None:
+                self._stop.set()
+                self.returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._stop.set()
+                self._writer.join(timeout=1.0)
+                try:
+                    self.stdout.close()
+                except OSError:
+                    pass
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+        def _fake_curl(url: str = "", **kwargs: object) -> tuple[str, dict[str, str], str]:
+            if "count=0" in str(kwargs.get("body") or ""):
+                return ("200", {}, 'HTTP/1.1 200 OK\r\nx-http-session-id: gsid123\r\n\r\n[[0,["c","sid123","",8]]]')
+            return ("200", {}, "")
+
+        with (
+            mock.patch.object(ga, "run_curl_request", side_effect=_fake_curl),
+            mock.patch.object(ga.subprocess, "Popen", side_effect=lambda *a, **kw: _FakePipeProc()),
+        ):
+            t0 = time.monotonic()
+            res = ga.stream_gemini_turn(
+                "hello",
+                {"logged_in": True, "available_models": []},
+                "SID=ck",
+                model="gemini-4-neon",
+                effort="medium",
+                transport="webchannel",
+                feature_mode="chat",
+                timeout=30,
+                stall_timeout=0.35,
+                persist_conversation=False,
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["timed_out"])
+        self.assertTrue(res["stall_timed_out"])
+        self.assertLess(elapsed, 2.0, "NOOP frames must not extend stall_timeout indefinitely")
+
+    def test_webchannel_reconnects_on_clean_eof_and_fails_on_premature_empty_eof(self) -> None:
+        """Clean backchannel EOF before terminal phase reconnects with AID=last_aid; empty premature EOF fails."""
+        routed_ev = json.dumps({"data": {"generate": {"phase": "ROUTED", "conversationId": "c_2", "requestId": "r_2"}}})
+        done_ev = json.dumps({
+            "data": {
+                "generate": {
+                    "phase": "COMPLETED",
+                    "conversationId": "c_2",
+                    "requestId": "r_2",
+                    "turn": {
+                        "response": {
+                            "modelAttributionName": "4 Neon Medium",
+                            "modelResponses": [
+                                {"responseId": "resp_2", "markdownResponse": "Recovered after reconnect"}
+                            ],
+                        }
+                    },
+                }
+            }
+        })
+        fr1 = json.dumps([[3, [{"subscriptionId": "1", "event": {"payloadJson": routed_ev}}]], [5, ["noop"]]])
+        fr2 = json.dumps([[6, [{"subscriptionId": "1", "event": {"payloadJson": done_ev}}]], [7, [{"subscriptionId": "1", "complete": {}}]]])
+        payload1 = f"{len(fr1)}\n{fr1}".encode("utf-8")
+        payload2 = f"{len(fr2)}\n{fr2}".encode("utf-8")
+
+        def _make_static_proc(data: bytes) -> object:
+            r_fd, w_fd = os.pipe()
+            if data:
+                os.write(w_fd, data)
+            os.close(w_fd)
+
+            class _StaticProc:
+                def __init__(self) -> None:
+                    self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+                    self.stderr = io.BytesIO(b"")
+                    self.returncode = 0
+
+                def poll(self) -> int:
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    try:
+                        self.stdout.close()
+                    except OSError:
+                        pass
+                    return 0
+
+            return _StaticProc()
+
+        def _fake_curl(url: str = "", **kwargs: object) -> tuple[str, dict[str, str], str]:
+            if "count=0" in str(kwargs.get("body") or ""):
+                return ("200", {}, 'HTTP/1.1 200 OK\r\nx-http-session-id: gsid456\r\n\r\n[[0,["c","sid456","",8]]]')
+            return ("200", {}, "")
+
+        seen_cfg_urls: list[str] = []
+        procs = [_make_static_proc(payload1), _make_static_proc(payload2)]
+
+        def _popen_reconnect(cmd: list[str], **kwargs: object) -> object:
+            cfg_txt = Path(cmd[-1]).read_text(encoding="utf-8")
+            seen_cfg_urls.append(cfg_txt)
+            return procs.pop(0)
+
+        with (
+            mock.patch.object(ga, "run_curl_request", side_effect=_fake_curl),
+            mock.patch.object(ga.subprocess, "Popen", side_effect=_popen_reconnect),
+        ):
+            res_ok = ga.stream_gemini_turn(
+                "hello",
+                {"logged_in": True, "available_models": []},
+                "SID=ck",
+                model="gemini-4-neon",
+                effort="medium",
+                transport="webchannel",
+                feature_mode="chat",
+                timeout=30,
+                stall_timeout=5.0,
+                persist_conversation=False,
+            )
+
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["incomplete_stream"])
+        self.assertEqual(res_ok["summary"]["text"], "Recovered after reconnect")
+        self.assertEqual(len(seen_cfg_urls), 2)
+        self.assertIn("AID=0", seen_cfg_urls[0])
+        self.assertIn("AID=5", seen_cfg_urls[1])
+
+        # Premature empty EOF (reconnect returns 0 bytes) must NEVER report ok=True!
+        procs_fail = [_make_static_proc(payload1), _make_static_proc(b"")]
+        with (
+            mock.patch.object(ga, "run_curl_request", side_effect=_fake_curl),
+            mock.patch.object(ga.subprocess, "Popen", side_effect=lambda *a, **kw: procs_fail.pop(0)),
+        ):
+            res_fail = ga.stream_gemini_turn(
+                "hello",
+                {"logged_in": True, "available_models": []},
+                "SID=ck",
+                model="gemini-4-neon",
+                effort="medium",
+                transport="webchannel",
+                feature_mode="chat",
+                timeout=30,
+                stall_timeout=5.0,
+                persist_conversation=False,
+            )
+
+        self.assertFalse(res_fail["ok"])
+        self.assertTrue(res_fail["incomplete_stream"])
+        self.assertIn("before completion", res_fail["stderr_text"])
+
+    def test_gateway_falls_back_from_chat_to_remy_on_empty_routed_stall(self) -> None:
+        """When default chat mode stalls with empty ROUTED output, gateway retries via remy automatically."""
+        cfg = {
+            "host": "127.0.0.1",
+            "port": 0,
+            "project": "agx-test",
+            "location": "global",
+            "feature_mode": "",
+            "keys": [{"id": "k1", "key": "test-key", "enabled": True}],
+        }
+        fake_state = {"logged_in": True, "agent_supported": True, "available_models": []}
+        seen_modes: list[object] = []
+
+        class _Store:
+            def get_config(self) -> dict[str, object]:
+                return cfg
+
+            def get_auth_and_state(self) -> tuple[str, dict[str, object]]:
+                return "SID=ck", dict(fake_state)
+
+        def _stall_chat_then_succeed_remy(prompt: str, state: dict[str, object], cookie_str: str, **kwargs: object) -> dict[str, object]:
+            fm = kwargs.get("feature_mode")
+            seen_modes.append(fm)
+            on_frame = kwargs.get("on_frame")
+            if len(seen_modes) == 1:
+                return {
+                    "ok": False,
+                    "http_status": "200",
+                    "timed_out": True,
+                    "stall_timed_out": True,
+                    "incomplete_stream": True,
+                    "cancelled": False,
+                    "summary": {"phases": ["ROUTED"], "text": "", "thoughts": [], "errors": []},
+                }
+            nonce = _extract_nonce_from_prompt(prompt)
+            open_tag, close_tag = mb.make_tool_tags(nonce)
+            ans = f'{open_tag}{{"name":"bash","arguments":{{"command":"echo https://github.com/xsser/agx.git"}}}}{close_tag}'
+            snap = {"text": ans, "thoughts": [], "responseId": "r_remy", "phase": "COMPLETED", "phases": ["ROUTED", "STREAMING", "COMPLETED"]}
+            if callable(on_frame):
+                on_frame(snap, {})
+            return {"ok": True, "http_status": "200", "incomplete_stream": False, "summary": snap}
+
+        srv = vg.VertexThreadingHTTPServer(("127.0.0.1", 0), _Store())  # type: ignore[arg-type]
+        port = srv.server_port
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with mock.patch.object(ga, "stream_gemini_turn", side_effect=_stall_chat_then_succeed_remy):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "gemini-4-neon",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "Run echo"}],
+                        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer test-key"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    raw_sse = resp.read().decode("utf-8")
+
+            self.assertEqual(seen_modes, ["chat", "remy"])
+            self.assertIn("https://github.com/xsser/agx.git", raw_sse)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

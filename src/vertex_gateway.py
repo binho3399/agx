@@ -2218,8 +2218,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _upstream_failed(result: dict[str, Any]) -> bool:
-        """判断上游结果是否失败（含中途出错截断：存在 errors 且未正常 COMPLETED，或末阶段为 FAILED）。"""
-        if not result.get("ok"):
+        """判断上游结果是否失败（含中途出错截断：存在 errors 且未正常 COMPLETED，或末阶段为 FAILED，或未完成即空流断连）。"""
+        if not result.get("ok") or result.get("incomplete_stream"):
             return True
         summary = result.get("summary") or {}
         phases = summary.get("phases") or []
@@ -2270,6 +2270,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         open_tag, _ = mb.make_tool_tags(tool_nonce)
         stall_budget = min(float(max(1, int(self.server.upstream_timeout))), GW_TOOL_STALL_TIMEOUT)
         cur_prompt = prompt
+        cur_feature_mode = feature_mode
         committed_prefix = ""
         last_result: dict[str, Any] = {}
         last_drift_reason = ""
@@ -2347,7 +2348,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 mode_id=mode_id,
                 effort=effort,
                 transport=transport,
-                feature_mode=feature_mode,
+                feature_mode=cur_feature_mode,
                 conversation_id=conversation_id,
                 timeout=self.server.upstream_timeout,
                 stall_timeout=stall_budget,
@@ -2390,7 +2391,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 clean_final_text,
                 has_valid_tool_calls=has_valid_calls,
                 saw_builtin_code_exec=saw_code_exec,
-                stall_timed_out=bool(res.get("stall_timed_out")),
+                stall_timed_out=bool(res.get("stall_timed_out") or res.get("incomplete_stream")),
             )
 
             if not drift_reason:
@@ -2403,6 +2404,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             last_drift_reason = drift_reason
             if attempt >= GW_TOOL_MAX_DRIFT_RETRIES:
                 break
+
+            if (
+                drift_reason == "stream_stall"
+                and cur_feature_mode == "chat"
+                and not gate_released
+                and not clean_final_text
+            ):
+                # STANDARD_WEB_CHAT 在 ROUTED 阶段零输出停滞/断流时，自动切换 remy 重试以避开上游 chat 通道挂起
+                cur_feature_mode = "remy"
+                cur_prompt = prompt
+                continue
 
             if gate_released and clean_final_text:
                 committed_prefix = combined_text
@@ -4404,8 +4416,11 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
     eff_gw_timeout = int(args.timeout) if args.timeout is not None else ga._get_effective_stream_timeout()
     if args.daemon:
         existing_pid = _read_pid_file()
-        if existing_pid and _is_pid_alive(existing_pid) and probe_gateway_health(urls["base_url"]):
-            print(pal.warn(f"Vertex 网关已在后台运行 (PID={existing_pid}, {urls['base_url']})"))
+        if probe_gateway_health(urls["base_url"], timeout=0.3) is not None:
+            if existing_pid and _is_pid_alive(existing_pid):
+                print(pal.warn(f"Vertex 网关已在后台运行 (PID={existing_pid}, {urls['base_url']})"))
+            else:
+                print(pal.warn(f"Vertex 网关已在 {urls['base_url']} 运行"))
             return 0
         cmd = [
             sys.executable,
@@ -4458,14 +4473,16 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
                 env=dict(os.environ),
                 **popen_extra,
             )
-        ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
 
         ready = False
         for _ in range(60):
             if proc.poll() is not None:
                 break
             if probe_gateway_health(urls["base_url"], timeout=0.25):
-                ready = True
+                # 稍作复核，避免并发启动时探到其它实例却误把即将因 EADDRINUSE 退出的子进程写入 gateway.pid
+                time.sleep(0.05)
+                if proc.poll() is None:
+                    ready = True
                 break
             time.sleep(0.1)
 
@@ -4479,14 +4496,10 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
                         proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
-            try:
-                if _read_pid_file() == proc.pid:
-                    _gw_pid_file().unlink()
-            except OSError:
-                pass
             print(pal.error(f"后台 Vertex 网关启动失败，请检查日志: {log_path}"), file=sys.stderr)
             return 1
 
+        ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
         print(pal.ok(f"✓ Vertex AI 兼容网关已在后台启动 (PID={proc.pid})"))
         print(_format_gateway_card_text(cfg, running=True, show_secrets=bool(args.show_secrets)))
         print(pal.meta(f"日志文件: {log_path}"))

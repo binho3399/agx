@@ -5627,106 +5627,144 @@ def chat_webchannel_mode(
         gsid_q = urllib.parse.quote(gsid, safe="")
         sid_q = urllib.parse.quote(sid, safe="")
 
-        back_url = (
-            f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
-            f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-        )
-
         with tempfile.TemporaryDirectory(prefix="agx_wc_") as tmpdir:
             os.chmod(tmpdir, 0o700)
             wc_idle_to = max(1, int(args.timeout or _get_effective_stream_timeout()))
-            back_cfg = _build_curl_config(
-                url=back_url,
-                method="GET",
-                headers=base_headers,
-                connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
-                max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
-            )
-            back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-            proc = subprocess.Popen(
-                ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-            selector: Any = None
+            deadline = time.monotonic() + wc_idle_to
+            forward_sent = False
             try:
-                if interactive:
-                    live_printer.on_tick()
-                time.sleep(0.35)
-
-                forward_url = (
-                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
-                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-                )
-                post_body = (
-                    "count=2&ofs=0"
-                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
-                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
-                )
-                if interactive:
-                    live_printer.on_tick()
-                fwd_status, _, fwd_body = run_curl_request(
-                    url=forward_url,
-                    method="POST",
-                    headers=form_headers,
-                    body=post_body,
-                    timeout=20,
-                    with_meta=True,
-                )
-                if fwd_status and fwd_status != "200":
-                    live_printer.finish()
-                    print(
-                        i18n.tr(f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
-                        file=sys.stderr,
+                for back_attempt in range(1, 13):
+                    if saw_terminal or timed_out:
+                        break
+                    back_url = (
+                        f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+                        f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
                     )
-                    if result_out is not None:
-                        result_out["failed"] = True
-                    return 1
+                    back_cfg = _build_curl_config(
+                        url=back_url,
+                        method="GET",
+                        headers=base_headers,
+                        connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+                        max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+                    )
+                    back_cfg_path = _write_temp_secret_bytes(
+                        Path(tmpdir), f"back_{back_attempt}.cfg", back_cfg.encode("utf-8")
+                    )
+                    proc = subprocess.Popen(
+                        ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
+                    selector: Any = None
+                    got_bytes_this_conn = False
+                    conn_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    conn_buf = ""
+                    try:
+                        if not forward_sent:
+                            if interactive:
+                                live_printer.on_tick()
+                            time.sleep(0.35)
 
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = _pipe_selector(fd)
-                deadline = time.monotonic() + wc_idle_to
+                            forward_url = (
+                                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                                f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                            )
+                            post_body = (
+                                "count=2&ofs=0"
+                                f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                                f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                            )
+                            if interactive:
+                                live_printer.on_tick()
+                            fwd_status, _, fwd_body = run_curl_request(
+                                url=forward_url,
+                                method="POST",
+                                headers=form_headers,
+                                body=post_body,
+                                timeout=20,
+                                with_meta=True,
+                            )
+                            if fwd_status and fwd_status != "200":
+                                live_printer.finish()
+                                print(
+                                    i18n.tr(f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
+                                    file=sys.stderr,
+                                )
+                                if result_out is not None:
+                                    result_out["failed"] = True
+                                return 1
+                            forward_sent = True
 
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if not saw_terminal:
+                        assert proc.stdout is not None
+                        fd = proc.stdout.fileno()
+                        selector = _pipe_selector(fd)
+
+                        while True:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                if not saw_terminal:
+                                    timed_out = True
+                                break
+                            live_printer.on_tick()
+                            sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
+                            events = selector.select(timeout=sel_timeout)
+                            if not events:
+                                if saw_terminal or proc.poll() is not None:
+                                    break
+                                continue
+
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            got_bytes_this_conn = True
+                            prev_items = len(collected_items)
+                            text_chunk = conn_decoder.decode(chunk, final=False)
+                            raw_chunks.append(text_chunk)
+                            conn_buf += text_chunk
+
+                            frames, conn_buf = parse_webchannel_frames(conn_buf)
+                            _consume_frames(frames)
+                            if not saw_terminal and len(collected_items) > prev_items:
+                                deadline = time.monotonic() + wc_idle_to
+                            if saw_terminal:
+                                deadline = min(deadline, time.monotonic() + 0.35)
+
+                        tail = conn_decoder.decode(b"", final=True)
+                        if tail:
+                            raw_chunks.append(tail)
+                            conn_buf += tail
+                        if conn_buf.strip():
+                            prev_items = len(collected_items)
+                            rem_frames, conn_buf = parse_webchannel_frames(conn_buf)
+                            _consume_frames(rem_frames)
+                            if not saw_terminal and len(collected_items) > prev_items:
+                                deadline = time.monotonic() + wc_idle_to
+                    finally:
+                        if selector is not None:
+                            selector.close()
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=2)
+                        for _stream in (proc.stdout, proc.stderr):
+                            if _stream is not None:
+                                try:
+                                    _stream.close()
+                                except OSError:
+                                    pass
+                        if proc.returncode == 28 and not saw_terminal:
                             timed_out = True
+
+                    if saw_terminal or timed_out or not got_bytes_this_conn or proc.returncode not in (0, None):
                         break
-                    live_printer.on_tick()
-                    sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
-                    events = selector.select(timeout=sel_timeout)
-                    if not events:
-                        if saw_terminal or proc.poll() is not None:
-                            break
-                        continue
-
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
                         break
-                    if not saw_terminal:
-                        deadline = time.monotonic() + wc_idle_to
-                    text_chunk = utf8_decoder.decode(chunk, final=False)
-                    raw_chunks.append(text_chunk)
-                    buf += text_chunk
-
-                    frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(frames)
-                    if saw_terminal:
-                        deadline = min(deadline, time.monotonic() + 0.35)
-
-                tail = utf8_decoder.decode(b"", final=True)
-                if tail:
-                    raw_chunks.append(tail)
-                    buf += tail
-                if buf.strip():
-                    rem_frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(rem_frames)
             finally:
-                if selector is not None:
-                    selector.close()
                 term_url = (
                     f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
                     f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
@@ -5741,15 +5779,6 @@ def chat_webchannel_mode(
                     )
                 except Exception:
                     pass
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                if proc.returncode == 28 and not saw_terminal:
-                    timed_out = True
     except KeyboardInterrupt:
         interrupted = True
 
@@ -6108,10 +6137,24 @@ def stream_gemini_turn(
             state["graphql_xsrf"] = local_state["graphql_xsrf"]
 
         elapsed = max(0.0, time.monotonic() - turn_t0)
+        http_phases = summary.get("phases") or []
+        http_incomplete = bool(
+            not cancelled
+            and not timed_out
+            and items
+            and not (http_phases and http_phases[-1] in TERMINAL_PHASES)
+            and not (summary.get("text") or "").strip()
+            and not summary.get("interactive_prompts")
+            and not summary.get("errors")
+        )
+        if http_incomplete and not stderr_text:
+            last_phase = http_phases[-1] if http_phases else "NONE"
+            stderr_text = f"HTTP stream ended before completion (last phase: {last_phase}, no output received)"
         failed = bool(
             cancelled
             or timed_out
             or not items
+            or http_incomplete
             or summary_is_failure(summary, http_status=http_status)
         )
         # 若绑定了本地 Chrome 或 CDP Profile 且遇到 1061 会话轮换过期，自动无感刷新一次最新 Cookie 并重发
@@ -6180,6 +6223,7 @@ def stream_gemini_turn(
             "elapsed": elapsed,
             "timed_out": timed_out,
             "stall_timed_out": bool(timed_out and stall_timeout is not None),
+            "incomplete_stream": http_incomplete,
             "cancelled": cancelled,
             "stderr_text": stderr_text,
             "raw_preview": body_text[:600],
@@ -6378,128 +6422,172 @@ def stream_gemini_turn(
     sid = sid_match.group(1).strip()
     gsid_q = urllib.parse.quote(gsid, safe="")
     sid_q = urllib.parse.quote(sid, safe="")
-    back_url = (
-        f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
-        f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-    )
 
     with tempfile.TemporaryDirectory(prefix="agx_wc_stream_") as tmpdir:
         os.chmod(tmpdir, 0o700)
         wc_idle_to = eff_stream_to
-        back_cfg = _build_curl_config(
-            url=back_url,
-            method="GET",
-            headers=base_headers,
-            connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
-            max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
-        )
-        back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        selector: Any = None
+        eff_wc_idle = min(float(wc_idle_to), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(wc_idle_to)
+        deadline = time.monotonic() + eff_wc_idle
+        forward_sent = False
         try:
-            if cancel_event is not None:
-                cancel_event.wait(0.15)
-            else:
-                time.sleep(0.15)
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-            else:
-                forward_url = (
-                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
-                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+            for back_attempt in range(1, 13):
+                if saw_terminal or cancelled or timed_out:
+                    break
+                back_url = (
+                    f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+                    f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
                 )
-                post_body = (
-                    "count=2&ofs=0"
-                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
-                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                back_cfg = _build_curl_config(
+                    url=back_url,
+                    method="GET",
+                    headers=base_headers,
+                    connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+                    max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
                 )
+                back_cfg_path = _write_temp_secret_bytes(
+                    Path(tmpdir), f"back_{back_attempt}.cfg", back_cfg.encode("utf-8")
+                )
+                proc = subprocess.Popen(
+                    ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+                selector: Any = None
+                got_bytes_this_conn = False
+                conn_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                conn_buf = ""
                 try:
-                    fwd_status, _, fwd_body = run_curl_request(
-                        url=forward_url,
-                        method="POST",
-                        headers=form_headers,
-                        body=post_body,
-                        timeout=20,
-                        with_meta=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    return {
-                        "ok": False,
-                        "http_status": "502",
-                        "summary": {},
-                        "meta": meta,
-                        "elapsed": max(0.0, time.monotonic() - turn_t0),
-                        "timed_out": False,
-                        "cancelled": False,
-                        "stderr_text": i18n.tr(f"WebChannel 上行发送异常: {exc}"),
-                        "raw_preview": str(exc)[:600],
-                        "channel": "webchannel",
-                    }
-                if fwd_status and fwd_status != "200":
-                    return {
-                        "ok": False,
-                        "http_status": fwd_status,
-                        "summary": {},
-                        "meta": meta,
-                        "elapsed": max(0.0, time.monotonic() - turn_t0),
-                        "timed_out": False,
-                        "cancelled": False,
-                        "stderr_text": i18n.tr(f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
-                        "raw_preview": fwd_body[:600],
-                        "channel": "webchannel",
-                    }
+                    if not forward_sent:
+                        if cancel_event is not None:
+                            cancel_event.wait(0.15)
+                        else:
+                            time.sleep(0.15)
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                        else:
+                            forward_url = (
+                                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                                f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                            )
+                            post_body = (
+                                "count=2&ofs=0"
+                                f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                                f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                            )
+                            try:
+                                fwd_status, _, fwd_body = run_curl_request(
+                                    url=forward_url,
+                                    method="POST",
+                                    headers=form_headers,
+                                    body=post_body,
+                                    timeout=20,
+                                    with_meta=True,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                return {
+                                    "ok": False,
+                                    "http_status": "502",
+                                    "summary": {},
+                                    "meta": meta,
+                                    "elapsed": max(0.0, time.monotonic() - turn_t0),
+                                    "timed_out": False,
+                                    "cancelled": False,
+                                    "stderr_text": i18n.tr(f"WebChannel 上行发送异常: {exc}"),
+                                    "raw_preview": str(exc)[:600],
+                                    "channel": "webchannel",
+                                }
+                            if fwd_status and fwd_status != "200":
+                                return {
+                                    "ok": False,
+                                    "http_status": fwd_status,
+                                    "summary": {},
+                                    "meta": meta,
+                                    "elapsed": max(0.0, time.monotonic() - turn_t0),
+                                    "timed_out": False,
+                                    "cancelled": False,
+                                    "stderr_text": i18n.tr(f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
+                                    "raw_preview": fwd_body[:600],
+                                    "channel": "webchannel",
+                                }
+                            forward_sent = True
 
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = _pipe_selector(fd)
-                eff_wc_idle = min(float(wc_idle_to), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(wc_idle_to)
-                deadline = time.monotonic() + eff_wc_idle
+                    if not cancelled:
+                        assert proc.stdout is not None
+                        fd = proc.stdout.fileno()
+                        selector = _pipe_selector(fd)
 
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled = True
-                        break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if not saw_terminal:
-                            timed_out = True
-                        break
-                    events = selector.select(timeout=max(0.05, min(0.08, rem)))
-                    if not events:
-                        if saw_terminal or proc.poll() is not None:
-                            break
-                        continue
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    if not saw_terminal:
-                        deadline = time.monotonic() + eff_wc_idle
-                    text_chunk = utf8_decoder.decode(chunk, final=False)
-                    raw_chunks.append(text_chunk)
-                    buf += text_chunk
-                    frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(frames)
-                    if cancelled:
-                        break
-                    if saw_terminal:
-                        deadline = min(deadline, time.monotonic() + 0.35)
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled = True
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                if not saw_terminal:
+                                    timed_out = True
+                                break
+                            events = selector.select(timeout=max(0.05, min(0.08, rem)))
+                            if not events:
+                                if saw_terminal or proc.poll() is not None:
+                                    break
+                                continue
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            got_bytes_this_conn = True
+                            prev_items = len(collected_items)
+                            text_chunk = conn_decoder.decode(chunk, final=False)
+                            raw_chunks.append(text_chunk)
+                            conn_buf += text_chunk
+                            frames, conn_buf = parse_webchannel_frames(conn_buf)
+                            _consume_frames(frames)
+                            if cancelled:
+                                break
+                            if not saw_terminal and len(collected_items) > prev_items:
+                                deadline = time.monotonic() + eff_wc_idle
+                            if saw_terminal:
+                                deadline = min(deadline, time.monotonic() + 0.35)
 
-                if not cancelled:
-                    tail = utf8_decoder.decode(b"", final=True)
-                    if tail:
-                        raw_chunks.append(tail)
-                        buf += tail
-                    if buf.strip():
-                        rem_frames, buf = parse_webchannel_frames(buf)
-                        _consume_frames(rem_frames)
+                        if not cancelled:
+                            tail = conn_decoder.decode(b"", final=True)
+                            if tail:
+                                raw_chunks.append(tail)
+                                conn_buf += tail
+                            if conn_buf.strip():
+                                prev_items = len(collected_items)
+                                rem_frames, conn_buf = parse_webchannel_frames(conn_buf)
+                                _consume_frames(rem_frames)
+                                if not saw_terminal and len(collected_items) > prev_items:
+                                    deadline = time.monotonic() + eff_wc_idle
+                finally:
+                    if selector is not None:
+                        selector.close()
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                    if proc.stderr is not None:
+                        err_part = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        if err_part:
+                            stderr_text = err_part
+                    for _stream in (proc.stdout, proc.stderr):
+                        if _stream is not None:
+                            try:
+                                _stream.close()
+                            except OSError:
+                                pass
+                    if proc.returncode == 28 and not saw_terminal and not cancelled:
+                        timed_out = True
+
+                if saw_terminal or cancelled or timed_out or not got_bytes_this_conn or proc.returncode not in (0, None):
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
         finally:
-            if selector is not None:
-                selector.close()
             term_url = (
                 f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
                 f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
@@ -6508,17 +6596,6 @@ def stream_gemini_turn(
                 run_curl_request(url=term_url, method="POST", headers=base_headers, timeout=5, with_meta=False)
             except Exception:
                 pass
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            if proc.stderr is not None:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-            if proc.returncode == 28 and not saw_terminal and not cancelled:
-                timed_out = True
 
     summary = summarize_graphql_items(collected_items, local_state, persist_conversation=persist_conversation) if collected_items else {}
     if summary and not cancelled:
@@ -6536,7 +6613,24 @@ def stream_gemini_turn(
     if persist_conversation and "last_conversation" in local_state:
         state["last_conversation"] = local_state["last_conversation"]
     elapsed = max(0.0, time.monotonic() - turn_t0)
-    failed = bool(cancelled or timed_out or not collected_items or summary_is_failure(summary))
+    wc_phases = summary.get("phases") or []
+    reached_terminal = bool(saw_terminal or (wc_phases and wc_phases[-1] in TERMINAL_PHASES))
+    incomplete_stream = bool(
+        not cancelled
+        and not reached_terminal
+        and not (summary.get("text") or "").strip()
+        and not summary.get("interactive_prompts")
+    )
+    if incomplete_stream and not timed_out and not stderr_text:
+        last_phase = wc_phases[-1] if wc_phases else "NONE"
+        stderr_text = f"WebChannel stream ended before completion (last phase: {last_phase}, no output received)"
+    failed = bool(
+        cancelled
+        or timed_out
+        or not collected_items
+        or incomplete_stream
+        or summary_is_failure(summary)
+    )
     if (
         failed
         and not cancelled
@@ -6601,6 +6695,7 @@ def stream_gemini_turn(
         "elapsed": elapsed,
         "timed_out": timed_out,
         "stall_timed_out": bool(timed_out and stall_timeout is not None),
+        "incomplete_stream": incomplete_stream,
         "cancelled": cancelled,
         "stderr_text": stderr_text,
         "raw_preview": "".join(raw_chunks)[:600],
