@@ -3838,6 +3838,61 @@ def _pick_selected_model_response(resp: dict[str, Any]) -> dict[str, Any] | None
     return None
 
 
+_CANNED_WEB_ERROR_CORE = (
+    r"(?:"
+    r"I['\u2019]m having a hard time fulfilling your request\.\s*Can I help you with something else instead\?"
+    r"|I seem to be encountering an error\.\s*Can I try something else for you\?"
+    r"|I encountered an error doing what you asked\.\s*Could you try again\?"
+    r")"
+)
+_WORKSPACE_PERMISSION_SENTENCE = (
+    r"[^\n.!?]{0,120}I['\u2019]ll need your permission to turn on the Workspace app\."
+)
+CANNED_WEB_ERROR_PREFIX_RE = re.compile(
+    rf"^\s*(?:{_CANNED_WEB_ERROR_CORE}(?:\s*{_WORKSPACE_PERMISSION_SENTENCE})?|{_WORKSPACE_PERMISSION_SENTENCE})",
+    re.IGNORECASE,
+)
+
+
+def strip_canned_web_error_prefix(text: str) -> tuple[str, str]:
+    """剥离 Gemini Web 注入在正文开头的罐头错误/权限提示前缀，返回 (清洗后正文, 命中的罐头前缀)。"""
+    if not text:
+        return text, ""
+    remaining = text
+    matched_parts: list[str] = []
+    while True:
+        m = CANNED_WEB_ERROR_PREFIX_RE.match(remaining)
+        if not m:
+            break
+        matched_seg = m.group(0).strip()
+        if matched_seg:
+            matched_parts.append(matched_seg)
+        remaining = remaining[m.end() :].lstrip()
+    if not matched_parts:
+        return text, ""
+    return remaining, " ".join(matched_parts)
+
+
+def _extract_code_executions(node: Any, out: list[dict[str, str]]) -> None:
+    """递归提取 GraphQL 节点中的 codeExecution.executedCode（去重保序）。"""
+    if isinstance(node, dict):
+        ce = node.get("codeExecution")
+        if isinstance(ce, dict):
+            code = ce.get("executedCode")
+            if isinstance(code, str) and code.strip():
+                lang = str(ce.get("language") or "").strip().lower()
+                entry = {"language": lang, "code": code.strip()}
+                if entry not in out:
+                    out.append(entry)
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                _extract_code_executions(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _extract_code_executions(item, out)
+
+
 def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
     """从单条 GraphQL 响应帧中提取阶段、错误、续聊坐标、模型归属、正文、思考与状态。"""
     snap: dict[str, Any] = {
@@ -3849,6 +3904,8 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
         "modelAttributionName": "",
         "resolvedModeCategory": "",
         "text": "",
+        "canned_error": "",
+        "code_executions": [],
         "thoughts": [],
         "thought_headers": [],
         "status_updates": [],
@@ -3951,6 +4008,19 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
             if chosen.get(tkey):
                 _extract_thought_texts(chosen[tkey], snap["thoughts"], snap["thought_headers"])
 
+        _extract_code_executions(chosen, snap["code_executions"])
+        for rkey, rval in resp.items():
+            if rkey != "modelResponses" and isinstance(rval, (dict, list)):
+                _extract_code_executions(rval, snap["code_executions"])
+    else:
+        _extract_code_executions(resp, snap["code_executions"])
+
+    if snap["text"]:
+        cleaned_txt, canned_txt = strip_canned_web_error_prefix(snap["text"])
+        if canned_txt:
+            snap["canned_error"] = canned_txt
+            snap["text"] = cleaned_txt
+
     for tkey in ("thinkingState", "thoughtSteps", "thoughtBlocks"):
         if resp.get(tkey):
             _extract_thought_texts(resp[tkey], snap["thoughts"], snap["thought_headers"])
@@ -3962,7 +4032,11 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
             _extract_ast_text(spr["constrainedChildren"], ast_parts, top_level=True)
             joined_ast = "".join(ast_parts).strip()
             if joined_ast:
-                snap["text"] = joined_ast
+                cleaned_ast, canned_ast = strip_canned_web_error_prefix(joined_ast)
+                if canned_ast and not snap["canned_error"]:
+                    snap["canned_error"] = canned_ast
+                if cleaned_ast:
+                    snap["text"] = cleaned_ast
 
     status_list = resp.get("statusUpdateResponses")
     if isinstance(status_list, list):
@@ -4244,6 +4318,8 @@ def summarize_graphql_items(
     model_attr_name = ""
     resolved_mode_cat = ""
     latest_text = ""
+    last_canned_error = ""
+    code_executions: list[dict[str, str]] = []
     thoughts: list[str] = []
     thought_headers: list[str] = []
     status_updates: list[str] = []
@@ -4266,6 +4342,11 @@ def summarize_graphql_items(
         if snap["text"]:
             if len(snap["text"]) >= len(latest_text) or snap["phase"] in TERMINAL_PHASES:
                 latest_text = snap["text"]
+        if snap.get("canned_error"):
+            last_canned_error = str(snap["canned_error"])
+        for ce in snap.get("code_executions") or []:
+            if ce not in code_executions:
+                code_executions.append(ce)
         for t in snap["thoughts"]:
             if t not in thoughts:
                 thoughts.append(t)
@@ -4307,6 +4388,8 @@ def summarize_graphql_items(
         "resolvedModeCategory": resolved_mode_cat,
         "text": latest_text,
         "texts": [latest_text] if latest_text else [],
+        "canned_error": "" if latest_text else last_canned_error,
+        "code_executions": code_executions,
         "thoughts": thoughts,
         "thought_headers": thought_headers,
         "status_updates": status_updates,
@@ -4851,6 +4934,8 @@ def summary_is_failure(summary: dict[str, Any], http_status: str = "") -> bool:
         return True
     if summary.get("text") or summary.get("interactive_prompts"):
         return False
+    if summary.get("canned_error"):
+        return True
     phases = summary.get("phases", [])
     if summary.get("errors"):
         return True
@@ -6253,6 +6338,9 @@ def stream_gemini_turn(
             except Exception:  # noqa: BLE001
                 pass
 
+        if not (summary.get("text") or "").strip() and summary.get("canned_error") and not stderr_text:
+            stderr_text = f"Upstream Gemini Web returned canned error response: {summary['canned_error']}"
+
         return {
             "ok": not failed,
             "http_status": http_status,
@@ -6755,6 +6843,8 @@ def stream_gemini_turn(
         retried_res = _retry_wc_after_auth_refresh()
         if retried_res is not None:
             return retried_res
+    if not (summary.get("text") or "").strip() and summary.get("canned_error") and not stderr_text:
+        stderr_text = f"Upstream Gemini Web returned canned error response: {summary['canned_error']}"
     return {
         "ok": not failed,
         "http_status": "200" if collected_items else "",
