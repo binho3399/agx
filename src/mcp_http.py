@@ -541,7 +541,23 @@ class McpSessionStore:
         with self._lock:
             self._evict_expired_unlocked(now)
             if len(self._sessions) >= self.max_sessions:
-                raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+                # 同令牌重复 initialize/discover 未显式 DELETE 时，按 LRU 淘汰该令牌最旧会话，防止本地网关/IDE 轮询触顶锁死
+                evict_sid = next(
+                    (
+                        existing_sid
+                        for existing_sid, existing in self._sessions.items()
+                        if hmac.compare_digest(existing["token_fp"].encode("utf-8"), token_fp.encode("utf-8"))
+                    ),
+                    None,
+                )
+                if evict_sid is None:
+                    raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+                evicted = self._sessions.pop(evict_sid, None)
+                if evicted and evicted.get("sse_queue") is not None:
+                    try:
+                        evicted["sse_queue"].put_nowait(None)
+                    except Exception:  # noqa: BLE001
+                        pass
             sid = secrets.token_urlsafe(24)
             sess = {
                 "session_id": sid,

@@ -683,6 +683,23 @@ class Issue3GatewayToolTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_mcp_session_store_evicts_same_token_lru_and_preserves_cross_token_limit(self) -> None:
+        import mcp_http as mh
+
+        store = mh.McpSessionStore(max_sessions=2, ttl_sec=3600)
+        s1 = store.create(token_fp="tok_a", scope="full", transport="streamable-http")
+        s2 = store.create(token_fp="tok_a", scope="full", transport="streamable-http")
+        # Touch s1 so s2 becomes the oldest LRU session for tok_a
+        self.assertIsNotNone(store.get_verified(s1["session_id"], token_fp="tok_a"))
+        s3 = store.create(token_fp="tok_a", scope="full", transport="streamable-http")
+        self.assertEqual(store.count(), 2)
+        self.assertIsNotNone(store.get_verified(s1["session_id"], token_fp="tok_a"))
+        self.assertIsNone(store.get_verified(s2["session_id"], token_fp="tok_a"))
+        self.assertIsNotNone(store.get_verified(s3["session_id"], token_fp="tok_a"))
+        # Different token cannot evict tok_a's active sessions when store is full
+        with self.assertRaises(OverflowError):
+            store.create(token_fp="tok_b", scope="full", transport="streamable-http")
+
 
 if __name__ == "__main__":
     unittest.main()
